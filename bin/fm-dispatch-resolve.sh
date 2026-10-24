@@ -716,7 +716,7 @@ RESULT=$(jq -n --arg floor "$CONFIDENCE_FLOOR" --argjson lat "$LAT_MS" --arg non
   def applicable($c; $p; $lane; $m; $qs):
     (bare($m)) as $bare |
     [rows($c; $p; $lane)[] | select(
-      .scope == "all_models" or .scope == "all_products" or
+      .scope == "all_models" or .scope == "all_products" or .scope == "included_quota" or
       ($m != "" and (.scope == ("model:" + $bare) or .scope == ("product:" + $bare))) or
       ($qs != null and .scope == $qs)
     )];
