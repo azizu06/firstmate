@@ -80,6 +80,9 @@ OBSERVE_ONLY_TOOLS='taskoutput taskstop taskget tasklist cronlist bashoutput kil
 # widen by accident.
 PLAN_ONLY_TOOLS='taskcreate taskupdate'
 
+# Only a stdin SendMessage addressed to the captain's hub may bypass denial.
+SENDMESSAGE_ALLOWED_TO='hub'
+
 TOOL=""
 TOOL_SET=0
 CLAUDE_MODE=0
@@ -189,6 +192,12 @@ match_delegation_stem() {  # <tool-name>
   local LC_ALL=C normalized allowed stem
   normalized=${1//[^A-Za-z0-9]/}
   shopt -s nocasematch
+  if [[ $normalized == sendmessage && $TOOL_SET -eq 0 ]] &&
+    jq -es --arg to "$SENDMESSAGE_ALLOWED_TO" \
+      'length == 1 and .[0].tool_input.to == $to' >/dev/null 2>&1 <<<"$PAYLOAD"; then
+    shopt -u nocasematch
+    return 0
+  fi
   for allowed in $OBSERVE_ONLY_TOOLS $PLAN_ONLY_TOOLS; do
     if [[ $normalized == "$allowed" ]]; then
       shopt -u nocasematch

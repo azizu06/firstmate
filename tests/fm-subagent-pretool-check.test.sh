@@ -259,6 +259,45 @@ test_malformed_transport_fails_open() {
   pass "malformed, empty, and tool-name-less payloads fail open rather than blocking every tool call"
 }
 
+send_payload() {
+  local payload=$1 rc=0
+  : > "$OUT"; : > "$ERR"
+  printf '%s' "$payload" \
+    | FM_ROOT_OVERRIDE="$PRIMARY" FM_HOME="$PRIMARY" FM_STATE_OVERRIDE="$STATE" \
+      "$CHECK" --claude > "$OUT" 2> "$ERR" || rc=$?
+  return "$rc"
+}
+
+test_sendmessage_allows_only_hub() {
+  local rc=0
+  send_payload '{"tool_name":"SendMessage","tool_input":{"to":"hub","message":"report"}}' || rc=$?
+  [ "$rc" -eq 0 ] || fail "SendMessage to hub must allow, got exit $rc: $(cat "$ERR")"
+  [ ! -s "$OUT" ] && [ ! -s "$ERR" ] || fail "SendMessage to hub allow wrote output"
+
+  rc=0
+  send_payload '{"tool_name":"SendMessage","tool_input":{"to":"devtools","message":"go"}}' || rc=$?
+  [ "$rc" -eq 2 ] || fail "SendMessage to devtools must deny, got exit $rc"
+
+  rc=0
+  send_payload '{"tool_name":"SendMessage","tool_input":{"message":"go"}}' || rc=$?
+  [ "$rc" -eq 2 ] || fail "SendMessage without a recipient must deny, got exit $rc"
+
+  rc=0
+  send_payload '{"tool_name":"SendMessage","tool_input":{"to":"Hub","message":"go"}}' || rc=$?
+  [ "$rc" -eq 2 ] || fail "SendMessage to a near-miss of hub must deny, got exit $rc"
+
+  rc=0
+  send_payload '{"tool_name":"SendMessage","tool_input":{"to":"hub\n","message":"go"}}' || rc=$?
+  [ "$rc" -eq 2 ] || fail "SendMessage to hub with a trailing newline must deny, got exit $rc"
+
+  rc=0
+  send_payload '{"tool_name":"Agent","tool_input":{"to":"hub","prompt":"go"}}' || rc=$?
+  [ "$rc" -eq 2 ] || fail "a non-SendMessage delegation tool addressed to hub must still deny, got exit $rc"
+
+  expect_deny "CLI mode has no recipient, so SendMessage" SendMessage
+  pass "SendMessage is allowed only to exactly hub; other recipients, a missing one, and other tools stay denied"
+}
+
 test_missing_jq_stdin_transport_fails_open() {
   local fakebin="$TMP_ROOT/no-jq-bin" bash_bin cat_bin rc=0
   bash_bin=$(command -v bash) || fail "test needs bash to simulate the hook shebang"
@@ -338,8 +377,8 @@ test_raw_fast_path_skips_jq_without_changing_decisions() {
 # suffix around stem-free padding, so the raw-scan size bound is tested exactly.
 sized_payload() {  # <bytes> <prefix> <suffix>
   local pad=$(( $1 - ${#2} - ${#3} )) fill
-  printf -v fill '%*s' "$pad" ''
-  printf '%s%s%s' "$2" "${fill// /x}" "$3"
+  fill=$(printf '%*s' "$pad" '' | tr ' ' x)
+  printf '%s%s%s' "$2" "$fill" "$3"
 }
 
 test_raw_fast_path_size_bound() {
@@ -415,6 +454,7 @@ test_escape_hatch_allows_deliberate_use
 test_task_worktree_and_non_firstmate_repo_are_inert
 test_secondmate_home_is_in_scope
 test_stdin_transports_and_output_shapes
+test_sendmessage_allows_only_hub
 test_malformed_transport_fails_open
 test_missing_jq_stdin_transport_fails_open
 test_raw_fast_path_skips_jq_without_changing_decisions

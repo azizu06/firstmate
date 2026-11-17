@@ -42,6 +42,8 @@ The tracked Claude PreToolUse matcher is `.*`, so every Claude tool name reaches
 A stem-enumerating matcher would reintroduce the fail-open-by-enumeration problem this guard exists to solve, because any future tool name outside the matcher would be silently missed before the script could inspect it.
 A tool is delegation-shaped when its normalized lowercase name contains a stem listed in `DELEGATION_STEMS` in `bin/fm-subagent-pretool-check.sh`, the authoritative classification owner.
 
+One recipient exception: `SendMessage` whose stdin `tool_input.to` is exactly `hub` is allowed, so the primary can report to the captain's hub session; any other or missing recipient, and CLI `--tool` mode, stays denied.
+
 Three exclusions keep the shape test from producing false positives.
 
 - A name beginning `mcp__` is never classified.
