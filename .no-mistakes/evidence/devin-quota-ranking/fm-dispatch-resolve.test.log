@@ -22,6 +22,7 @@ ok - preferred provider: floor
 ok - absent key is off: one stderr line, exit 0, no network call
 ok - TYPESAFE_API_KEY= in .env activates the tool; environment and config overrides work
 ok - clear: one rule Choice request, key on the fd header only, spendPriority argmax over every candidate
+ok - TypeSafe base supports environment and .env overrides and rejects unsafe URLs before sending
 ok - OpenRouter clear uses the same output contract and keeps its key out of argv and child environments
 ok - OpenRouter ambiguous, malformed, HTTP, and missing-model paths are handled
 ok - mapping: a declared macos-keychain service and optional account become the lookup, and the key rides the fd header
@@ -39,8 +40,11 @@ ok - the never-send check runs on the final openai request body
 ok - openai malformed, partial, refused, ambiguous, HTTP, and transport paths return to normal intake
 ok - never-send list withholds the request on a match or a bad list, and never prints the value
 ok - rules snapshots and shell quoting preserve the profile protocol
+ok - quota_scope binds an agy candidate to its declared tier row
 ok - no-rule fallback, Agy, Gemini, and documented configurations resolve
 ok - ambiguous: confidence below the fixed floor hands the decision back
+ok - task record: every exit-0 outcome records its decision for data/<id>/brief.md, and exit 2 records none
+ok - task record: the configured data root, including FM_DATA_OVERRIDE, decides where the record goes
 ok - per-rule confidence floors fall to the most probable runner-up that clears its own floor
 ok - only the brief's task sections and scout tag reach the model, with a whole-brief fallback
 ok - escalate: a rule declared approval: captain never yields a profile

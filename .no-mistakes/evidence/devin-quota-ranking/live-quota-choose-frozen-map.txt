@@ -1,0 +1,24 @@
+[head @ ec6cb0ac] $ fm-quota-choose.sh --snapshot <synthetic devin+claude> --candidate devin:swe-2-medium --candidate claude:sonnet
+  exit=2
+  error: unknown harness: devin
+
+[base @ 427056c4] $ fm-quota-choose.sh --snapshot <synthetic devin+claude> --candidate devin:swe-2-medium --candidate claude:sonnet
+  exit=2
+  error: unknown harness: devin
+
+[head @ ec6cb0ac] $ fm-quota-choose.sh --snapshot <synthetic devin+claude> --candidate devin:fusion-claude-fable-5-1-high-sidekick-swe-2-medium
+  exit=2
+  error: unknown harness: devin
+
+[base @ 427056c4] $ fm-quota-choose.sh --snapshot <synthetic devin+claude> --candidate devin:fusion-claude-fable-5-1-high-sidekick-swe-2-medium
+  exit=2
+  error: unknown harness: devin
+
+[head @ ec6cb0ac] $ fm-quota-choose.sh --snapshot <synthetic devin+claude> --candidate claude:sonnet
+  exit=0
+  claude sonnet
+
+[base @ 427056c4] $ fm-quota-choose.sh --snapshot <synthetic devin+claude> --candidate claude:sonnet
+  exit=0
+  claude sonnet
+

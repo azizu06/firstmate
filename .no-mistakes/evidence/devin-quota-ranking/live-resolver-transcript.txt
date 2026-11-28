@@ -1,0 +1,303 @@
+=== S1 priced Devin line wins on a healthy included window -> escalate ===
+$ FM_HOME=<lab> TYPESAFE_BASE=http://127.0.0.1:<port> bin/fm-dispatch-resolve.sh <lab>/data/devin-task/brief.md
+--- rules (config/crew-dispatch.json):
+{"rules":[{"when":"Devin work.","use":[{"harness":"devin","model":"swe-2-medium"},{"harness":"devin"},{"harness":"devin","model":"fusion-claude-fable-5-1-high-sidekick-swe-2-medium"},{"harness":"claude","model":"sonnet","effort":"high"}]}]}
+--- devin quota rows: [{"scope":"included_quota","status":"known","effectivePercentRemaining":100,"runway":{"status":"through_reset"},"selection":{"spendPriority":12.9}}]
+--- exit: 0
+--- stdout:
+dispatch-resolve:
+  status: escalate
+  model: jev-1.13.0   latency_ms: 0   tokens: 10/4
+  rule: rule_1 (Devin work.)   confidence: 0.9
+  probabilities: rule_1=0.9 default=0.1
+  reason: devin:fusion-claude-fable-5-1-high-sidekick-swe-2-medium is not a Free SWE-2 line: a priced Devin launch requires the captain's explicit approval before dispatch and is allowed only when the native Claude or Codex quota is exhausted
+  note: rule matched
+  candidate: devin:swe-2-medium  provider=devin  -> eligible, unranked: no applicable quota row for provider devin: disclosed uncertainty
+  candidate: devin:-  provider=devin  -> eligible, unranked: no applicable quota row for provider devin: disclosed uncertainty
+  candidate: devin:fusion-claude-fable-5-1-high-sidekick-swe-2-medium  provider=devin  scope=included_quota  remaining=100%  spendPriority=12.9  runway=through_reset  -> eligible
+  candidate: claude:sonnet  provider=claude  scope=all_models  remaining=79%  spendPriority=-0.4627  runway=projected_exhaustion  -> eligible
+--- quota-axi calls: 1
+--- classifier POSTs: 1
+--- task record data/devin-task/dispatch-resolution.json:
+{"task":"devin-task","status":"escalate","profile":null}
+
+=== S2 exhausted included window: Free and modelless stay eligible, priced vetoed, claude clears ===
+$ FM_HOME=<lab> TYPESAFE_BASE=http://127.0.0.1:<port> bin/fm-dispatch-resolve.sh <lab>/data/devin-task/brief.md
+--- rules (config/crew-dispatch.json):
+{"rules":[{"when":"Devin work.","use":[{"harness":"devin","model":"swe-2-medium"},{"harness":"devin"},{"harness":"devin","model":"fusion-claude-fable-5-1-high-sidekick-swe-2-medium"},{"harness":"claude","model":"sonnet","effort":"high"}]}]}
+--- devin quota rows: [{"scope":"included_quota","status":"known","effectivePercentRemaining":0,"runway":{"status":"exhausted_now"},"selection":{}}]
+--- exit: 0
+--- stdout:
+dispatch-resolve:
+  status: clear
+  model: jev-1.13.0   latency_ms: 0   tokens: 10/4
+  rule: rule_1 (Devin work.)   confidence: 0.9
+  probabilities: rule_1=0.9 default=0.1
+  note: rule matched
+  note: 2 eligible candidate(s) unranked (devin)
+  candidate: devin:swe-2-medium  provider=devin  -> eligible, unranked: no applicable quota row for provider devin: disclosed uncertainty
+  candidate: devin:-  provider=devin  -> eligible, unranked: no applicable quota row for provider devin: disclosed uncertainty
+  candidate: devin:fusion-claude-fable-5-1-high-sidekick-swe-2-medium  provider=devin  scope=included_quota  remaining=0%  spendPriority=-  runway=exhausted_now  -> not eligible: runway exhausted_now at included_quota
+  candidate: claude:sonnet  provider=claude  scope=all_models  remaining=79%  spendPriority=-0.4627  runway=projected_exhaustion  -> eligible
+  profile: --harness 'claude' --model 'sonnet' --effort 'high'
+--- quota-axi calls: 1
+--- classifier POSTs: 1
+--- task record data/devin-task/dispatch-resolution.json:
+{"task":"devin-task","status":"clear","profile":{"harness":"claude","model":"sonnet","effort":"high"}}
+
+=== S3 model id 'acme/swe-2-max' vs exact Free ids ===
+$ FM_HOME=<lab> TYPESAFE_BASE=http://127.0.0.1:<port> bin/fm-dispatch-resolve.sh <lab>/data/devin-task/brief.md
+--- rules (config/crew-dispatch.json):
+{"rules":[{"when":"Devin work.","use":[{"harness":"devin","model":"acme/swe-2-max"},{"harness":"claude","model":"sonnet","effort":"high"}]}]}
+--- devin quota rows: [{"scope":"included_quota","status":"known","effectivePercentRemaining":100,"runway":{"status":"through_reset"},"selection":{"spendPriority":12.9}}]
+--- exit: 0
+--- stdout:
+dispatch-resolve:
+  status: escalate
+  model: jev-1.13.0   latency_ms: 0   tokens: 10/4
+  rule: rule_1 (Devin work.)   confidence: 0.9
+  probabilities: rule_1=0.9 default=0.1
+  reason: devin:acme/swe-2-max is not a Free SWE-2 line: a priced Devin launch requires the captain's explicit approval before dispatch and is allowed only when the native Claude or Codex quota is exhausted
+  note: rule matched
+  candidate: devin:acme/swe-2-max  provider=devin  scope=included_quota  remaining=100%  spendPriority=12.9  runway=through_reset  -> eligible
+  candidate: claude:sonnet  provider=claude  scope=all_models  remaining=79%  spendPriority=-0.4627  runway=projected_exhaustion  -> eligible
+--- quota-axi calls: 1
+--- classifier POSTs: 1
+--- task record data/devin-task/dispatch-resolution.json:
+{"task":"devin-task","status":"escalate","profile":null}
+
+=== S3 model id 'SWE-2-MAX' vs exact Free ids ===
+$ FM_HOME=<lab> TYPESAFE_BASE=http://127.0.0.1:<port> bin/fm-dispatch-resolve.sh <lab>/data/devin-task/brief.md
+--- rules (config/crew-dispatch.json):
+{"rules":[{"when":"Devin work.","use":[{"harness":"devin","model":"SWE-2-MAX"},{"harness":"claude","model":"sonnet","effort":"high"}]}]}
+--- devin quota rows: [{"scope":"included_quota","status":"known","effectivePercentRemaining":100,"runway":{"status":"through_reset"},"selection":{"spendPriority":12.9}}]
+--- exit: 0
+--- stdout:
+dispatch-resolve:
+  status: escalate
+  model: jev-1.13.0   latency_ms: 0   tokens: 10/4
+  rule: rule_1 (Devin work.)   confidence: 0.9
+  probabilities: rule_1=0.9 default=0.1
+  reason: devin:SWE-2-MAX is not a Free SWE-2 line: a priced Devin launch requires the captain's explicit approval before dispatch and is allowed only when the native Claude or Codex quota is exhausted
+  note: rule matched
+  candidate: devin:SWE-2-MAX  provider=devin  scope=included_quota  remaining=100%  spendPriority=12.9  runway=through_reset  -> eligible
+  candidate: claude:sonnet  provider=claude  scope=all_models  remaining=79%  spendPriority=-0.4627  runway=projected_exhaustion  -> eligible
+--- quota-axi calls: 1
+--- classifier POSTs: 1
+--- task record data/devin-task/dispatch-resolution.json:
+{"task":"devin-task","status":"escalate","profile":null}
+
+=== S3 model id 'Swe-2-Medium' vs exact Free ids ===
+$ FM_HOME=<lab> TYPESAFE_BASE=http://127.0.0.1:<port> bin/fm-dispatch-resolve.sh <lab>/data/devin-task/brief.md
+--- rules (config/crew-dispatch.json):
+{"rules":[{"when":"Devin work.","use":[{"harness":"devin","model":"Swe-2-Medium"},{"harness":"claude","model":"sonnet","effort":"high"}]}]}
+--- devin quota rows: [{"scope":"included_quota","status":"known","effectivePercentRemaining":100,"runway":{"status":"through_reset"},"selection":{"spendPriority":12.9}}]
+--- exit: 0
+--- stdout:
+dispatch-resolve:
+  status: escalate
+  model: jev-1.13.0   latency_ms: 0   tokens: 10/4
+  rule: rule_1 (Devin work.)   confidence: 0.9
+  probabilities: rule_1=0.9 default=0.1
+  reason: devin:Swe-2-Medium is not a Free SWE-2 line: a priced Devin launch requires the captain's explicit approval before dispatch and is allowed only when the native Claude or Codex quota is exhausted
+  note: rule matched
+  candidate: devin:Swe-2-Medium  provider=devin  scope=included_quota  remaining=100%  spendPriority=12.9  runway=through_reset  -> eligible
+  candidate: claude:sonnet  provider=claude  scope=all_models  remaining=79%  spendPriority=-0.4627  runway=projected_exhaustion  -> eligible
+--- quota-axi calls: 1
+--- classifier POSTs: 1
+--- task record data/devin-task/dispatch-resolution.json:
+{"task":"devin-task","status":"escalate","profile":null}
+
+=== S3 model id 'swe-2-max' vs exact Free ids ===
+$ FM_HOME=<lab> TYPESAFE_BASE=http://127.0.0.1:<port> bin/fm-dispatch-resolve.sh <lab>/data/devin-task/brief.md
+--- rules (config/crew-dispatch.json):
+{"rules":[{"when":"Devin work.","use":[{"harness":"devin","model":"swe-2-max"},{"harness":"claude","model":"sonnet","effort":"high"}]}]}
+--- devin quota rows: [{"scope":"included_quota","status":"known","effectivePercentRemaining":100,"runway":{"status":"through_reset"},"selection":{"spendPriority":12.9}}]
+--- exit: 0
+--- stdout:
+dispatch-resolve:
+  status: clear
+  model: jev-1.13.0   latency_ms: 0   tokens: 10/4
+  rule: rule_1 (Devin work.)   confidence: 0.9
+  probabilities: rule_1=0.9 default=0.1
+  note: rule matched
+  note: 1 eligible candidate(s) unranked (devin)
+  candidate: devin:swe-2-max  provider=devin  -> eligible, unranked: no applicable quota row for provider devin: disclosed uncertainty
+  candidate: claude:sonnet  provider=claude  scope=all_models  remaining=79%  spendPriority=-0.4627  runway=projected_exhaustion  -> eligible
+  profile: --harness 'claude' --model 'sonnet' --effort 'high'
+--- quota-axi calls: 1
+--- classifier POSTs: 1
+--- task record data/devin-task/dispatch-resolution.json:
+{"task":"devin-task","status":"clear","profile":{"harness":"claude","model":"sonnet","effort":"high"}}
+
+=== S4a shared_quota: priced Devin line declared first -> escalate, no quota-axi call ===
+$ FM_HOME=<lab> TYPESAFE_BASE=http://127.0.0.1:<port> bin/fm-dispatch-resolve.sh <lab>/data/devin-task/brief.md
+--- rules (config/crew-dispatch.json):
+{"shared_quota":true,"rules":[{"when":"Devin work.","use":[{"harness":"devin","model":"fusion-claude-fable-5-1-high-sidekick-swe-2-medium"},{"harness":"devin","model":"swe-2-medium"},{"harness":"claude","model":"sonnet"}]}]}
+--- devin quota rows: [{"scope":"included_quota","status":"known","effectivePercentRemaining":100,"runway":{"status":"through_reset"},"selection":{"spendPriority":12.9}}]
+--- exit: 0
+--- stdout:
+dispatch-resolve:
+  status: escalate
+  model: jev-1.13.0   latency_ms: 0   tokens: 10/4
+  rule: rule_1 (Devin work.)   confidence: 0.9
+  probabilities: rule_1=0.9 default=0.1
+  reason: devin:fusion-claude-fable-5-1-high-sidekick-swe-2-medium is not a Free SWE-2 line: a priced Devin launch requires the captain's explicit approval before dispatch and is allowed only when the native Claude or Codex quota is exhausted
+  note: rule matched
+  candidate: devin:fusion-claude-fable-5-1-high-sidekick-swe-2-medium  provider=devin  -> eligible (quota ranking off: home declares a single shared quota)
+  candidate: devin:swe-2-medium  provider=devin  -> eligible (quota ranking off: home declares a single shared quota)
+  candidate: claude:sonnet  provider=claude  -> eligible (quota ranking off: home declares a single shared quota)
+--- quota-axi calls: 0
+--- classifier POSTs: 1
+--- task record data/devin-task/dispatch-resolution.json:
+{"task":"devin-task","status":"escalate","profile":null}
+
+=== S4b shared_quota: Free Devin line declared first -> clear devin swe-2-medium ===
+$ FM_HOME=<lab> TYPESAFE_BASE=http://127.0.0.1:<port> bin/fm-dispatch-resolve.sh <lab>/data/devin-task/brief.md
+--- rules (config/crew-dispatch.json):
+{"shared_quota":true,"rules":[{"when":"Devin work.","use":[{"harness":"devin","model":"swe-2-medium"},{"harness":"devin","model":"fusion-claude-fable-5-1-high-sidekick-swe-2-medium"},{"harness":"claude","model":"sonnet"}]}]}
+--- devin quota rows: [{"scope":"included_quota","status":"known","effectivePercentRemaining":100,"runway":{"status":"through_reset"},"selection":{"spendPriority":12.9}}]
+--- exit: 0
+--- stdout:
+dispatch-resolve:
+  status: clear
+  model: jev-1.13.0   latency_ms: 0   tokens: 10/4
+  rule: rule_1 (Devin work.)   confidence: 0.9
+  probabilities: rule_1=0.9 default=0.1
+  note: rule matched
+  candidate: devin:swe-2-medium  provider=devin  -> eligible (quota ranking off: home declares a single shared quota)
+  candidate: devin:fusion-claude-fable-5-1-high-sidekick-swe-2-medium  provider=devin  -> eligible (quota ranking off: home declares a single shared quota)
+  candidate: claude:sonnet  provider=claude  -> eligible (quota ranking off: home declares a single shared quota)
+  profile: --harness 'devin' --model 'swe-2-medium'
+--- quota-axi calls: 0
+--- classifier POSTs: 1
+--- task record data/devin-task/dispatch-resolution.json:
+{"task":"devin-task","status":"clear","profile":{"harness":"devin","model":"swe-2-medium","effort":null}}
+
+=== S4c shared_quota: case-variant SWE-2-HIGH declared first -> escalate ===
+$ FM_HOME=<lab> TYPESAFE_BASE=http://127.0.0.1:<port> bin/fm-dispatch-resolve.sh <lab>/data/devin-task/brief.md
+--- rules (config/crew-dispatch.json):
+{"shared_quota":true,"rules":[{"when":"Devin work.","use":[{"harness":"devin","model":"SWE-2-HIGH"},{"harness":"claude","model":"sonnet"}]}]}
+--- devin quota rows: [{"scope":"included_quota","status":"known","effectivePercentRemaining":100,"runway":{"status":"through_reset"},"selection":{"spendPriority":12.9}}]
+--- exit: 0
+--- stdout:
+dispatch-resolve:
+  status: escalate
+  model: jev-1.13.0   latency_ms: 0   tokens: 10/4
+  rule: rule_1 (Devin work.)   confidence: 0.9
+  probabilities: rule_1=0.9 default=0.1
+  reason: devin:SWE-2-HIGH is not a Free SWE-2 line: a priced Devin launch requires the captain's explicit approval before dispatch and is allowed only when the native Claude or Codex quota is exhausted
+  note: rule matched
+  candidate: devin:SWE-2-HIGH  provider=devin  -> eligible (quota ranking off: home declares a single shared quota)
+  candidate: claude:sonnet  provider=claude  -> eligible (quota ranking off: home declares a single shared quota)
+--- quota-axi calls: 0
+--- classifier POSTs: 1
+--- task record data/devin-task/dispatch-resolution.json:
+{"task":"devin-task","status":"escalate","profile":null}
+
+=== S5 credits headroom never counts as included_quota headroom ===
+$ FM_HOME=<lab> TYPESAFE_BASE=http://127.0.0.1:<port> bin/fm-dispatch-resolve.sh <lab>/data/devin-task/brief.md
+--- rules (config/crew-dispatch.json):
+{"rules":[{"when":"Devin work.","use":[{"harness":"devin","model":"fusion-claude-fable-5-1-high-sidekick-swe-2-medium"},{"harness":"claude","model":"sonnet","effort":"high"}]}]}
+--- devin quota rows: [{"scope":"included_quota","status":"known","effectivePercentRemaining":0,"runway":{"status":"exhausted_now"},"selection":{}},{"scope":"credits","status":"known","effectivePercentRemaining":100,"runway":{"status":"through_reset"},"selection":{"spendPriority":50}}]
+--- exit: 0
+--- stdout:
+dispatch-resolve:
+  status: clear
+  model: jev-1.13.0   latency_ms: 0   tokens: 10/4
+  rule: rule_1 (Devin work.)   confidence: 0.9
+  probabilities: rule_1=0.9 default=0.1
+  note: rule matched
+  candidate: devin:fusion-claude-fable-5-1-high-sidekick-swe-2-medium  provider=devin  scope=included_quota  remaining=0%  spendPriority=-  runway=exhausted_now  -> not eligible: runway exhausted_now at included_quota
+  candidate: claude:sonnet  provider=claude  scope=all_models  remaining=79%  spendPriority=-0.4627  runway=projected_exhaustion  -> eligible
+  profile: --harness 'claude' --model 'sonnet' --effort 'high'
+--- quota-axi calls: 1
+--- classifier POSTs: 1
+--- task record data/devin-task/dispatch-resolution.json:
+{"task":"devin-task","status":"clear","profile":{"harness":"claude","model":"sonnet","effort":"high"}}
+
+=== S6a explicit provider codex on a priced devin profile wins over the map; gate still escalates ===
+$ FM_HOME=<lab> TYPESAFE_BASE=http://127.0.0.1:<port> bin/fm-dispatch-resolve.sh <lab>/data/devin-task/brief.md
+--- rules (config/crew-dispatch.json):
+{"rules":[{"when":"Devin work.","use":[{"harness":"devin","model":"fusion-claude-fable-5-1-high-sidekick-swe-2-medium","provider":"codex"},{"harness":"claude","model":"sonnet","effort":"high"}]}]}
+--- devin quota rows: [{"scope":"included_quota","status":"known","effectivePercentRemaining":100,"runway":{"status":"through_reset"},"selection":{"spendPriority":12.9}}]
+--- exit: 0
+--- stdout:
+dispatch-resolve:
+  status: escalate
+  model: jev-1.13.0   latency_ms: 0   tokens: 10/4
+  rule: rule_1 (Devin work.)   confidence: 0.9
+  probabilities: rule_1=0.9 default=0.1
+  reason: devin:fusion-claude-fable-5-1-high-sidekick-swe-2-medium is not a Free SWE-2 line: a priced Devin launch requires the captain's explicit approval before dispatch and is allowed only when the native Claude or Codex quota is exhausted
+  note: rule matched
+  candidate: devin:fusion-claude-fable-5-1-high-sidekick-swe-2-medium  provider=codex  scope=all_models  remaining=31%  spendPriority=-0.1649  runway=projected_exhaustion  -> eligible
+  candidate: claude:sonnet  provider=claude  scope=all_models  remaining=79%  spendPriority=-0.4627  runway=projected_exhaustion  -> eligible
+--- quota-axi calls: 1
+--- classifier POSTs: 1
+--- task record data/devin-task/dispatch-resolution.json:
+{"task":"devin-task","status":"escalate","profile":null}
+
+=== S6b explicit provider codex on a Free devin profile ranks on codex and clears ===
+$ FM_HOME=<lab> TYPESAFE_BASE=http://127.0.0.1:<port> bin/fm-dispatch-resolve.sh <lab>/data/devin-task/brief.md
+--- rules (config/crew-dispatch.json):
+{"rules":[{"when":"Devin work.","use":[{"harness":"devin","model":"swe-2-medium","provider":"codex"},{"harness":"claude","model":"sonnet","effort":"high"}]}]}
+--- devin quota rows: [{"scope":"included_quota","status":"known","effectivePercentRemaining":100,"runway":{"status":"through_reset"},"selection":{"spendPriority":12.9}}]
+--- exit: 0
+--- stdout:
+dispatch-resolve:
+  status: clear
+  model: jev-1.13.0   latency_ms: 0   tokens: 10/4
+  rule: rule_1 (Devin work.)   confidence: 0.9
+  probabilities: rule_1=0.9 default=0.1
+  note: rule matched
+  candidate: devin:swe-2-medium  provider=codex  scope=all_models  remaining=31%  spendPriority=-0.1649  runway=projected_exhaustion  -> eligible
+  candidate: claude:sonnet  provider=claude  scope=all_models  remaining=79%  spendPriority=-0.4627  runway=projected_exhaustion  -> eligible
+  profile: --harness 'devin' --model 'swe-2-medium'
+--- quota-axi calls: 1
+--- classifier POSTs: 1
+--- task record data/devin-task/dispatch-resolution.json:
+{"task":"devin-task","status":"clear","profile":{"harness":"devin","model":"swe-2-medium","effort":null}}
+
+=== S6c pi lane declaring provider devin gets no included_quota row ===
+$ FM_HOME=<lab> TYPESAFE_BASE=http://127.0.0.1:<port> bin/fm-dispatch-resolve.sh <lab>/data/devin-task/brief.md
+--- rules (config/crew-dispatch.json):
+{"rules":[{"when":"Devin work.","use":[{"harness":"pi","model":"devin/fusion-claude-fable-5-1-high-sidekick-swe-2-medium","provider":"devin"},{"harness":"claude","model":"sonnet","effort":"high"}]}]}
+--- devin quota rows: [{"scope":"included_quota","status":"known","effectivePercentRemaining":100,"runway":{"status":"through_reset"},"selection":{"spendPriority":12.9}}]
+--- exit: 0
+--- stdout:
+dispatch-resolve:
+  status: clear
+  model: jev-1.13.0   latency_ms: 0   tokens: 10/4
+  rule: rule_1 (Devin work.)   confidence: 0.9
+  probabilities: rule_1=0.9 default=0.1
+  note: rule matched
+  note: 1 eligible candidate(s) unranked (devin)
+  candidate: pi:devin/fusion-claude-fable-5-1-high-sidekick-swe-2-medium  provider=devin  -> eligible, unranked: no applicable quota row for provider devin: disclosed uncertainty
+  candidate: claude:sonnet  provider=claude  scope=all_models  remaining=79%  spendPriority=-0.4627  runway=projected_exhaustion  -> eligible
+  profile: --harness 'claude' --model 'sonnet' --effort 'high'
+--- quota-axi calls: 1
+--- classifier POSTs: 1
+--- task record data/devin-task/dispatch-resolution.json:
+{"task":"devin-task","status":"clear","profile":{"harness":"claude","model":"sonnet","effort":"high"}}
+
+=== S8 declared quota_scope still binds its row: Free devin line with quota_scope credits ranks on it ===
+$ FM_HOME=<lab> TYPESAFE_BASE=http://127.0.0.1:<port> bin/fm-dispatch-resolve.sh <lab>/data/devin-task/brief.md
+--- rules (config/crew-dispatch.json):
+{"rules":[{"when":"Devin work.","use":[{"harness":"devin","model":"swe-2-medium","quota_scope":"credits"},{"harness":"claude","model":"sonnet","effort":"high"}]}]}
+--- devin quota rows: [{"scope":"included_quota","status":"known","effectivePercentRemaining":0,"runway":{"status":"exhausted_now"},"selection":{}},{"scope":"credits","status":"known","effectivePercentRemaining":100,"runway":{"status":"through_reset"},"selection":{"spendPriority":50}}]
+--- exit: 0
+--- stdout:
+dispatch-resolve:
+  status: clear
+  model: jev-1.13.0   latency_ms: 0   tokens: 10/4
+  rule: rule_1 (Devin work.)   confidence: 0.9
+  probabilities: rule_1=0.9 default=0.1
+  note: rule matched
+  candidate: devin:swe-2-medium  provider=devin  scope=credits  remaining=100%  spendPriority=50  runway=through_reset  -> eligible
+  candidate: claude:sonnet  provider=claude  scope=all_models  remaining=79%  spendPriority=-0.4627  runway=projected_exhaustion  -> eligible
+  profile: --harness 'devin' --model 'swe-2-medium'
+--- quota-axi calls: 1
+--- classifier POSTs: 1
+--- task record data/devin-task/dispatch-resolution.json:
+{"task":"devin-task","status":"clear","profile":{"harness":"devin","model":"swe-2-medium","effort":null}}
+
