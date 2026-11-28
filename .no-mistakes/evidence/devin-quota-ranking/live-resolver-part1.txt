@@ -1,0 +1,75 @@
+
+===== S1 priced harness-devin line wins on healthy included_quota =====
+$ crew-dispatch.json: {"rules":[{"when":"Devin work.","use":[{"harness":"devin","model":"swe-2-medium"},{"harness":"devin"},{"harness":"devin","model":"fusion-claude-fable-5-1-high-sidekick-swe-2-medium"},{"harness":"claude","model":"sonnet","effort":"high"}]}]}
+$ snapshot devin rows: [{"scope":"included_quota","pct":100,"runway":"through_reset","sp":12.9}]
+$ fm-dispatch-resolve.sh /tmp/fm-dr-lab.FYys4A/home/data/T1/brief.md
+dispatch-resolve:
+  status: escalate
+  model: jev-local   latency_ms: 0   tokens: 10/4
+  rule: rule_1 (Devin work.)   confidence: 0.9
+  probabilities: rule_1=0.9 default=0.1
+  reason: devin:fusion-claude-fable-5-1-high-sidekick-swe-2-medium is not a Free SWE-2 line: a priced Devin launch requires the captain's explicit approval before dispatch and is allowed only when the native Claude or Codex quota is exhausted
+  note: rule matched
+  candidate: devin:swe-2-medium  provider=devin  -> eligible, unranked: no applicable quota row for provider devin: disclosed uncertainty
+  candidate: devin:-  provider=devin  -> eligible, unranked: no applicable quota row for provider devin: disclosed uncertainty
+  candidate: devin:fusion-claude-fable-5-1-high-sidekick-swe-2-medium  provider=devin  scope=included_quota  remaining=100%  spendPriority=12.9  runway=through_reset  -> eligible
+  candidate: claude:sonnet  provider=claude  scope=all_models  remaining=79%  spendPriority=-0.4627  runway=projected_exhaustion  -> eligible
+[exit 0] [localhost POSTs: 1] [quota-axi calls: 1]
+[task record] {"task":"T1","status":"escalate","profile":null}
+
+===== S2 included_quota exhausted_now: priced vetoed, Free+modelless not vetoed =====
+$ crew-dispatch.json: {"rules":[{"when":"Devin work.","use":[{"harness":"devin","model":"swe-2-medium"},{"harness":"devin"},{"harness":"devin","model":"fusion-claude-fable-5-1-high-sidekick-swe-2-medium"},{"harness":"claude","model":"sonnet","effort":"high"}]}]}
+$ snapshot devin rows: [{"scope":"included_quota","pct":0,"runway":"exhausted_now","sp":null}]
+$ fm-dispatch-resolve.sh /tmp/fm-dr-lab.FYys4A/home/data/T1/brief.md
+dispatch-resolve:
+  status: clear
+  model: jev-local   latency_ms: 0   tokens: 10/4
+  rule: rule_1 (Devin work.)   confidence: 0.9
+  probabilities: rule_1=0.9 default=0.1
+  note: rule matched
+  note: 2 eligible candidate(s) unranked (devin)
+  candidate: devin:swe-2-medium  provider=devin  -> eligible, unranked: no applicable quota row for provider devin: disclosed uncertainty
+  candidate: devin:-  provider=devin  -> eligible, unranked: no applicable quota row for provider devin: disclosed uncertainty
+  candidate: devin:fusion-claude-fable-5-1-high-sidekick-swe-2-medium  provider=devin  scope=included_quota  remaining=0%  spendPriority=-  runway=exhausted_now  -> not eligible: runway exhausted_now at included_quota
+  candidate: claude:sonnet  provider=claude  scope=all_models  remaining=79%  spendPriority=-0.4627  runway=projected_exhaustion  -> eligible
+  profile: --harness 'claude' --model 'sonnet' --effort 'high'
+[exit 0] [localhost POSTs: 1] [quota-axi calls: 1]
+[task record] {"task":"T1","status":"clear","profile":{"harness":"claude","model":"sonnet","effort":"high"}}
+
+===== S3a credits/included_credits at 100% are not included_quota headroom (included exhausted) =====
+$ crew-dispatch.json: {"rules":[{"when":"Devin work.","use":[{"harness":"devin","model":"swe-2-medium"},{"harness":"devin"},{"harness":"devin","model":"fusion-claude-fable-5-1-high-sidekick-swe-2-medium"},{"harness":"claude","model":"sonnet","effort":"high"}]}]}
+$ snapshot devin rows: [{"scope":"included_quota","pct":0,"runway":"exhausted_now","sp":null},{"scope":"credits","pct":100,"runway":"through_reset","sp":50},{"scope":"included_credits","pct":100,"runway":"through_reset","sp":50}]
+$ fm-dispatch-resolve.sh /tmp/fm-dr-lab.FYys4A/home/data/T1/brief.md
+dispatch-resolve:
+  status: clear
+  model: jev-local   latency_ms: 0   tokens: 10/4
+  rule: rule_1 (Devin work.)   confidence: 0.9
+  probabilities: rule_1=0.9 default=0.1
+  note: rule matched
+  note: 2 eligible candidate(s) unranked (devin)
+  candidate: devin:swe-2-medium  provider=devin  -> eligible, unranked: no applicable quota row for provider devin: disclosed uncertainty
+  candidate: devin:-  provider=devin  -> eligible, unranked: no applicable quota row for provider devin: disclosed uncertainty
+  candidate: devin:fusion-claude-fable-5-1-high-sidekick-swe-2-medium  provider=devin  scope=included_quota  remaining=0%  spendPriority=-  runway=exhausted_now  -> not eligible: runway exhausted_now at included_quota
+  candidate: claude:sonnet  provider=claude  scope=all_models  remaining=79%  spendPriority=-0.4627  runway=projected_exhaustion  -> eligible
+  profile: --harness 'claude' --model 'sonnet' --effort 'high'
+[exit 0] [localhost POSTs: 1] [quota-axi calls: 1]
+[task record] {"task":"T1","status":"clear","profile":{"harness":"claude","model":"sonnet","effort":"high"}}
+
+===== S3b credits-only snapshot: priced line never ranks on credits =====
+$ crew-dispatch.json: {"rules":[{"when":"Devin work.","use":[{"harness":"devin","model":"swe-2-medium"},{"harness":"devin"},{"harness":"devin","model":"fusion-claude-fable-5-1-high-sidekick-swe-2-medium"},{"harness":"claude","model":"sonnet","effort":"high"}]}]}
+$ snapshot devin rows: [{"scope":"credits","pct":100,"runway":"through_reset","sp":50},{"scope":"included_credits","pct":100,"runway":"through_reset","sp":50}]
+$ fm-dispatch-resolve.sh /tmp/fm-dr-lab.FYys4A/home/data/T1/brief.md
+dispatch-resolve:
+  status: clear
+  model: jev-local   latency_ms: 0   tokens: 10/4
+  rule: rule_1 (Devin work.)   confidence: 0.9
+  probabilities: rule_1=0.9 default=0.1
+  note: rule matched
+  note: 3 eligible candidate(s) unranked (devin)
+  candidate: devin:swe-2-medium  provider=devin  -> eligible, unranked: no applicable quota row for provider devin: disclosed uncertainty
+  candidate: devin:-  provider=devin  -> eligible, unranked: no applicable quota row for provider devin: disclosed uncertainty
+  candidate: devin:fusion-claude-fable-5-1-high-sidekick-swe-2-medium  provider=devin  -> eligible, unranked: no applicable quota row for provider devin: disclosed uncertainty
+  candidate: claude:sonnet  provider=claude  scope=all_models  remaining=79%  spendPriority=-0.4627  runway=projected_exhaustion  -> eligible
+  profile: --harness 'claude' --model 'sonnet' --effort 'high'
+[exit 0] [localhost POSTs: 1] [quota-axi calls: 1]
+[task record] {"task":"T1","status":"clear","profile":{"harness":"claude","model":"sonnet","effort":"high"}}

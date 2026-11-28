@@ -69,3 +69,5 @@ ok - shared-quota keeps preferred_provider narrowing: the preferred family wins 
 ok - shared_quota false keeps the unchanged quota-ranked behavior
 ok - devin ranks priced lines on included_quota but escalates them for approval, and keeps Free and modelless lines eligible
 # all fm-dispatch-resolve tests passed
+bash tests/fm-dispatch-resolve.test.sh  15.13s user 23.82s system 74% cpu 52.074 total
+dispatch-resolve exit=0

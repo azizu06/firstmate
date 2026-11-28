@@ -1,24 +1,17 @@
-[head @ ec6cb0ac] $ fm-quota-choose.sh --snapshot <synthetic devin+claude> --candidate devin:swe-2-medium --candidate claude:sonnet
-  exit=2
-  error: unknown harness: devin
 
-[base @ 427056c4] $ fm-quota-choose.sh --snapshot <synthetic devin+claude> --candidate devin:swe-2-medium --candidate claude:sonnet
-  exit=2
-  error: unknown harness: devin
+===== S9 fm-quota-choose.sh --snapshot healthy.json --candidate devin:swe-2-medium --candidate claude:sonnet =====
+error: unknown harness: devin
+[exit 2]
 
-[head @ ec6cb0ac] $ fm-quota-choose.sh --snapshot <synthetic devin+claude> --candidate devin:fusion-claude-fable-5-1-high-sidekick-swe-2-medium
-  exit=2
-  error: unknown harness: devin
+===== S9 fm-quota-choose.sh --snapshot healthy.json --candidate devin:fusion-claude-fable-5-1-high-sidekick-swe-2-medium =====
+error: unknown harness: devin
+[exit 2]
 
-[base @ 427056c4] $ fm-quota-choose.sh --snapshot <synthetic devin+claude> --candidate devin:fusion-claude-fable-5-1-high-sidekick-swe-2-medium
-  exit=2
-  error: unknown harness: devin
+===== S9 fm-quota-choose.sh --snapshot healthy.json --candidate claude:sonnet =====
+claude sonnet
+[exit 0]
 
-[head @ ec6cb0ac] $ fm-quota-choose.sh --snapshot <synthetic devin+claude> --candidate claude:sonnet
-  exit=0
-  claude sonnet
-
-[base @ 427056c4] $ fm-quota-choose.sh --snapshot <synthetic devin+claude> --candidate claude:sonnet
-  exit=0
-  claude sonnet
-
+===== S9 lib lookups =====
+resolver map devin -> devin
+frozen map devin -> refused (rc=1)
+frozen map claude -> claude

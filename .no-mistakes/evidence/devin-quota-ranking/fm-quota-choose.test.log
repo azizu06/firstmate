@@ -58,4 +58,5 @@ ok - provider-table lookup reads the whole table before answering
 ok - provider-table lookup prints the provider when called directly under set -e
 ok - devin maps on the resolver table and stays off the frozen helper map
 # all fm-quota-choose tests passed
-exit=0
+bash tests/fm-quota-choose.test.sh  1.69s user 3.00s system 82% cpu 5.661 total
+quota-choose exit=0
