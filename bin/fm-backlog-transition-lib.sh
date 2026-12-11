@@ -174,12 +174,28 @@ fm_backlog_root() {  # <data-dir>
 }
 
 fm_backlog_data_relative() {  # <data-dir>
-  local data root
+  local data root given base parent
   data=$(fm_backlog_data_absolute "$1") || {
     FM_BACKLOG_TRANSITION_ERROR="data directory cannot be resolved: $1"
     return 1
   }
   root=$(fm_backlog_root "$data") || return 1
+  # Keep the name the home uses when data/ is a symlink to a sibling such as
+  # data.noindex: tasks-axi accepts data/<id>/report.md, not the link target.
+  given=$1
+  while [ "$given" != / ] && [ "${given%/}" != "$given" ]; do
+    given=${given%/}
+  done
+  base=${given##*/}
+  case "$given" in
+    */*) parent=${given%/*}; [ -n "$parent" ] || parent=/ ;;
+    *) parent=. ;;
+  esac
+  if [ -L "$given" ] && [ -n "$base" ] && [ "$base" != . ] && [ "$base" != .. ] \
+    && [ "$(CDPATH='' cd -- "$parent" 2>/dev/null && pwd -P)" = "$root" ]; then
+    printf '%s\n' "$base"
+    return 0
+  fi
   if [ "$data" = "$root" ]; then
     printf '.\n'
     return 0
