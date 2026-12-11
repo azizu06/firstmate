@@ -48,6 +48,10 @@ export FM_HOME FM_STATE_OVERRIDE="$STATE" FM_DATA_OVERRIDE="$DATA" FM_CONFIG_OVE
 . "$SCRIPT_DIR/fm-pr-lib.sh"
 # shellcheck source=bin/fm-timeout-lib.sh
 . "$SCRIPT_DIR/fm-timeout-lib.sh"
+# shellcheck source=bin/fm-home-dir-lib.sh
+. "$SCRIPT_DIR/fm-home-dir-lib.sh"
+fm_home_resolve_dir_to DATA "$DATA" "$FM_HOME"
+FM_DATA_OVERRIDE=$DATA
 
 fail() { printf 'fm-pr-follow: %s\n' "$*" >&2; exit 1; }
 usage() { sed -n '2,/^set -eu$/s/^# \{0,1\}//p' "$0"; }
