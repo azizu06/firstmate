@@ -7756,6 +7756,19 @@ if [ "$RELAUNCH" -eq 0 ]; then
   SPAWN_META_TMP=
 fi
 
+# Routing log: one tab-separated line per crewmate or scout dispatch decision
+# (time, task, kind, harness, model, effort, reason) so a captain can audit which
+# provider firstmate picked and why. The reason is FM_ROUTE_REASON, else the
+# dispatch override, else "unstated". Best-effort: a write failure never blocks
+# a spawn.
+if [ "$KIND" != secondmate ]; then
+  route_reason=${FM_ROUTE_REASON:-${DISPATCH_OVERRIDE:-unstated}}
+  route_reason=$(printf '%s' "$route_reason" | tr '\t\n\r' '   ')
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$ID" \
+    "$KIND$([ "$RELAUNCH" -eq 1 ] && printf ' relaunch')" "$HARNESS" "${MODEL:-default}" \
+    "${EFFORT:-default}" "$route_reason" >>"$DATA/routing-log.tsv" 2>/dev/null || true
+fi
+
 # Fuse the backlog In-flight transition into the publication that just created
 # the record (bin/fm-backlog-transition-lib.sh owns the invariant). It runs under
 # this task's own meta lock, so a steer or teardown racing the same id stays
