@@ -3076,6 +3076,43 @@ test_native_effort_validator_keeps_axes_separate
 test_native_pi_ultra_is_explicit_and_model_scoped
 test_batch_preserves_native_ultra
 test_pi_scout_launch_enters_recorded_worktree
+test_spawn_appends_routing_log_line() {
+  local rec id out status log
+  id=profile-routing-log-z13
+  rec=$(make_spawn_case profile-routing-log claude "$id")
+  read_case_record "$rec"
+  enable_dispatch_profile "$HOME_DIR"
+  record_dispatch "$HOME_DIR" "$id" ambiguous
+
+  out=$(FM_ROUTE_REASON=$'defined coding\tlane' run_ship_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" \
+    "$id" "$PROJ_DIR" --harness codex --model gpt-5 --effort high)
+  status=$?
+  expect_code 0 "$status" "routing-log spawn should launch: $out"
+  log="$HOME_DIR/data/routing-log.tsv"
+  assert_grep "$(printf '\t%s\tship\tcodex\tgpt-5\thigh\tdefined coding lane' "$id")" "$log" \
+    "routing log missing the task, kind, harness, model, effort and tab-free reason"
+  pass "a crewmate spawn appends its pick and reason to the routing log"
+}
+
+test_routing_log_falls_back_to_override_reason() {
+  local rec id out status
+  id=profile-routing-override-z13
+  rec=$(make_spawn_case profile-routing-override claude "$id")
+  read_case_record "$rec"
+  enable_dispatch_profile "$HOME_DIR"
+  record_dispatch "$HOME_DIR" "$id" clear claude opus high
+
+  out=$(FM_ROUTE_REASON= run_ship_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" \
+    "$id" "$PROJ_DIR" --harness codex --model gpt-5 --effort high --dispatch-override 'codex quota healthier')
+  status=$?
+  expect_code 0 "$status" "override spawn should launch: $out"
+  assert_grep "$(printf '\t%s\tship\tcodex\tgpt-5\thigh\tcodex quota healthier' "$id")" "$HOME_DIR/data/routing-log.tsv" \
+    "routing log did not fall back to the dispatch override reason"
+  pass "the routing log records the dispatch override when no route reason is set"
+}
+
+test_spawn_appends_routing_log_line
+test_routing_log_falls_back_to_override_reason
 test_pi_threads_model_and_max_effort
 test_pi_tui_mode_probe_is_safe_for_old_and_new_pi
 test_pi_signed_threads_shared_pi_profile_and_preserves_identity
