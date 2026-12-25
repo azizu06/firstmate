@@ -308,8 +308,8 @@ export function readCredential(file, now = Date.now()) {
   let cred;
   try {
     cred = JSON.parse(readFileSync(file, "utf8"));
-  } catch (err) {
-    throw new Refusal("credential_unreadable", `T3 credential ${file} is not valid JSON: ${err.message}`);
+  } catch {
+    throw new Refusal("credential_unreadable", `T3 credential ${file} is unreadable or is not valid JSON; sign in again`);
   }
   for (const key of ["origin", "access_token", "expires_at", "environment_id"]) {
     if (!cred[key]) throw new Refusal("credential_unreadable", `T3 credential ${file} lacks ${key}; sign in again`);

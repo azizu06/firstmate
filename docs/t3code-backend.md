@@ -56,7 +56,10 @@ Under T3's narrower modes Codex's sandbox blocks that write and Claude parks on 
 The credential is much narrower than T3's administrative bearer from `t3 auth session issue`, which this backend no longer uses; T3 accepts an `mcp-client` session only on `/mcp`.
 
 The credential, the server's origin, its environment id, and its version are written to the local, gitignored `config/t3code-token`, mode 0600.
-A missing credential refuses with an error that names the sign-in command; an expired, revoked, or incomplete one asks the captain to sign in again, an over-readable one asks for `chmod 600` or a fresh sign-in, and one that is not valid JSON names the parse error.
+A missing credential refusal names the sign-in command.
+An expired, revoked, or incomplete credential asks the captain to sign in again.
+A credential readable by others asks for `chmod 600` or a fresh sign-in.
+A malformed credential refusal reports the file path.
 A secondmate spawned on this backend gets `config/t3code-token` as a symlink to the primary's credential file, so its own daemon and crew use the same credential without a copy of the secret, and a fresh sign-in reaches them.
 Teardown removes that link, with the rest of the T3 environment the spawn wrote into the home, before a pooled home returns to the pool.
 
@@ -85,6 +88,45 @@ Every call first runs `tools/list` and refuses unless T3 offers every tool in `R
 It then refuses unless `t3_environment_read` reports the environment id recorded at sign-in, so a different T3 server behind the same address is never driven with this credential.
 A refusal names the missing tool or both environment ids, and spawn, control, and teardown stop before their first mutation.
 This gate replaces the HTTP dispatch probe and version floor of the pre-V2 transport, which T3 0.0.46 removed.
+
+## Update, switch, and undo
+
+Use this procedure before a Firstmate update, T3 version change, or first switch to T3.
+Keep the active home, installed commands, and default `~/.t3` outside the rehearsal.
+
+1. Record the current Firstmate commit, exact T3 binary version and location, environment id, backend selection, and harness/model/effort combinations used for dispatch.
+   Keep the previous Firstmate checkout and T3 binary available until the candidate passes.
+2. Prepare separate Firstmate code, home, and config directories under a temporary root.
+   Use a disposable T3 environment with its own origin and base directory and a credential issued for that environment, or run the portable fake-server tests below.
+   Use the same provider instance mappings and dispatch choices in the disposable environment when testing a real candidate.
+3. Run `bin/fm-t3code-check.sh --help` for the read-only probe and run the probe for each dispatch choice before and after changing one component at a time.
+   Pass the scratch config directory explicitly and pass the scratch project's T3 id for a project default.
+   Require exit zero and compare the reported version, environment id, and resolved selection against the intended target.
+   A portable fixture verifies Firstmate behavior against the fixture catalog, so use a separately authorized scratch server to verify the actual candidate T3 build.
+4. Run the portable T3 adapter and transport tests from [Regression entry points](#regression-entry-points) and include `tests/fm-update.test.sh` for a Firstmate change.
+   On any failure, stop before applying the update or restarting mates and retain the refusal and previous version information.
+
+The probe checks the advertised tool names and exercises the catalog reads.
+The receipt reports the credential's recorded access mode.
+Verifying mutation permissions and launch behavior requires a separately authorized scratch task.
+
+### Switch rehearsal
+
+1. Keep the existing backend setting and use the per-task `--backend t3code` selector for a new scratch task only after the check passes and a launch is authorized.
+2. Verify that the scratch task records `backend=t3code` and its T3 thread id.
+   Existing tasks remain bound to the backend in their metadata.
+3. Undo selection for future tasks by dropping the per-task selector.
+   If rehearsing a persistent selection, save the scratch `config/backend` file before writing `t3code`, then restore its original bytes or remove the scratch file if it was originally absent.
+   Retire any created scratch task through its recorded backend before shutting down its scratch T3 server.
+
+### Version rollback
+
+1. Stop only the candidate scratch server and point the rehearsal back at the retained Firstmate checkout and T3 binary.
+2. Start the prior binary with its prior scratch base directory, or restore a consistent pre-upgrade snapshot into a fresh scratch directory before starting it.
+   A newer T3 server may migrate its data, so keep the old base directory separate from the candidate's writable copy.
+3. Re-run the probe and portable tests and compare the receipt with the baseline.
+   Firstmate self-update is fast-forward-only and has no automatic rollback.
+   If a live update was separately authorized and already applied, pause dispatch and restarts and have the operator choose a guarded recovery or forward fix before changing live files or moving any branch.
 
 ## Task shape and metadata
 

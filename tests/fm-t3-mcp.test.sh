@@ -164,8 +164,12 @@ test_expiry_and_permissions() {
   mcp status
   expect_code 4 "$RC" "a missing credential must be refused"
   assert_contains "$ERR" "fm-t3-mcp.mjs login --access full-access" "the missing-credential refusal names the captain's sign-in"
-  t3_fake_credential "$CRED"
-  pass "fm-t3-mcp credential: refuses expired, missing, and over-readable credentials, and warns before expiry"
+  (umask 077; printf 'tok-sensitive-placeholder\n' > "$CRED")
+  mcp status
+  expect_code 4 "$RC" "malformed credential bytes must be refused"
+  assert_equals credential_unreadable "$(field "$OUT" error.code)" "malformed credential refusal code"
+  assert_not_contains "$OUT$ERR" "tok-sensitive-placeholder" "parse errors must withhold credential bytes"
+  pass "fm-t3-mcp credential: refuses expired, missing, over-readable, and malformed credentials, and warns before expiry"
 }
 
 test_revoked_credential_refused() {
