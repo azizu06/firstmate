@@ -1041,9 +1041,6 @@ fm_backlog_directory_present "$STATE" "state directory" || {
 # Fail closed before any fleet mutation: a no-mistakes gate agent must never spawn
 # a direct report (see bin/fm-gate-refuse-lib.sh).
 fm_refuse_if_gate_agent
-# Skip the watcher guard when re-exec'd for one pair of a batch (FM_SPAWN_NO_GUARD is
-# set by the batch loop below), so the guard runs once for the batch, not once per pair.
-[ -n "${FM_SPAWN_NO_GUARD:-}" ] || "$FM_ROOT/bin/fm-guard.sh" || true
 KIND=ship
 KIND_SET=0
 HARNESS_ARG=
@@ -2290,7 +2287,7 @@ if [ "${#POS[@]}" -gt 0 ] && [ "${POS[0]}" != "$idpart" ] && case "$idpart" in *
     pair_args=("${pair%%=*}" "${pair#*=}" "${shared_args[@]+"${shared_args[@]}"}")
     [ "$KIND" != scout ] || pair_args+=(--scout)
     pair_rc=0
-    FM_SPAWN_NO_GUARD=1 "$FM_ROOT/bin/fm-spawn.sh" "${pair_args[@]}" || pair_rc=$?
+    "$FM_ROOT/bin/fm-spawn.sh" "${pair_args[@]}" || pair_rc=$?
     if [ "$pair_rc" -eq "$FM_PROJECT_CAPACITY_DEFER_EXIT" ]; then
       echo "batch: DEFERRED ${pair%%=*} (${pair#*=}) - its project or this machine's lanes are at capacity, so it stays queued" >&2
       [ "$rc" -ne 0 ] || rc=$FM_PROJECT_CAPACITY_DEFER_EXIT
@@ -2385,6 +2382,131 @@ spawn_require_relocated_queued_work() {
     exit 1
   fi
 }
+
+spawn_resolve_fresh_args() {
+  if [ "$KIND" = secondmate ]; then
+    case "${POS[1]:-}" in
+    '' | claude | codex | opencode | pi | pi-signed | grok | kimi | cursor | gemini | muse | rovo | omp | agy | devin | commandcode | polytoken | cortex | kiro | hermes | abacusai)
+      ARG3=${POS[1]:-}
+      ;;
+    *' '*)
+      if [ "${#POS[@]}" -gt 2 ] || [ -d "${POS[1]}" ]; then
+        FIRSTMATE_HOME=${POS[1]}
+        ARG3=${POS[2]:-}
+      else
+        ARG3=${POS[1]}
+      fi
+      ;;
+    *)
+      FIRSTMATE_HOME=${POS[1]}
+      ARG3=${POS[2]:-}
+      ;;
+    esac
+  else
+    PROJ=${POS[1]}
+    ARG3=${POS[2]:-}
+  fi
+  [ -z "$HARNESS_ARG" ] || ARG3=$HARNESS_ARG
+}
+
+spawn_resolve_default_harness() {
+  if [ "$KIND" = secondmate ]; then
+    HARNESS=$("$FM_ROOT/bin/fm-harness.sh" secondmate "$ID")
+    harness_src='config/secondmate-harness (falling back to config/crew-harness)'
+  else
+    if [ -f "$CONFIG/crew-dispatch.json" ]; then
+      echo "error: config/crew-dispatch.json is active - pass an explicit harness resolved from the dispatch rules (the consultation backstop, so the rules are never silently skipped)." >&2
+      exit 1
+    fi
+    HARNESS=$("$FM_ROOT/bin/fm-harness.sh" crew)
+    harness_src='config/crew-harness'
+  fi
+}
+
+resolved_existing_dir() {
+  local path=$1
+  [ -d "$path" ] || {
+    echo "error: firstmate home does not exist or is not a directory: $path" >&2
+    return 1
+  }
+  cd "$path" && pwd -P
+}
+
+resolve_project_dir_arg() {
+  local path=$1
+  case "$path" in
+  projects/*) printf '%s/%s\n' "$PROJECTS" "${path#projects/}" ;;
+  *) printf '%s\n' "$path" ;;
+  esac
+}
+
+spawn_resolve_target() {
+  if [ "$KIND" = secondmate ]; then
+    if [ -z "$FIRSTMATE_HOME" ] && { [ -e "$STATE/$ID.meta" ] || [ -L "$STATE/$ID.meta" ]; }; then
+      fm_backlog_record_present "$STATE/$ID.meta" "task record" "$STATE" || {
+        echo "error: secondmate task record is unsafe: $FM_BACKLOG_TRANSITION_ERROR" >&2
+        exit 1
+      }
+      FIRSTMATE_HOME=$(grep '^home=' "$STATE/$ID.meta" | cut -d= -f2- || true)
+    fi
+    if [ -z "$FIRSTMATE_HOME" ]; then
+      FIRSTMATE_HOME=$(secondmate_registry_field "$DATA/secondmates.md" "$ID" home || true)
+    fi
+    [ -n "$FIRSTMATE_HOME" ] || {
+      echo "error: no firstmate home supplied or registered for $ID" >&2
+      exit 1
+    }
+  else
+    PROJ_ABS="$(cd "$(resolve_project_dir_arg "$PROJ")" && pwd)"
+  fi
+}
+
+PROJ=
+PROJ_ABS=
+ARG3=
+FIRSTMATE_HOME=
+HARNESS=
+REMOTE_SECONDMATE=0
+if [ "$KIND" = secondmate ] && [ "$(secondmate_registry_field "$DATA/secondmates.md" "$ID" remote 2>/dev/null || true)" = 1 ]; then
+  REMOTE_SECONDMATE=1
+fi
+
+# Remote secondmates select their backend from the route. Local T3 Codex
+# launches must confirm trust before the watcher or any spawn lock can write.
+if [ "$RELAUNCH" -eq 0 ] && [ "$REMOTE_SECONDMATE" -eq 0 ]; then
+  if [ "$BACKEND_SET" -eq 1 ]; then
+    BACKEND=$BACKEND_ARG
+    FM_BACKEND_DETECT_SIGNAL=""
+  else
+    # Called directly so the one detection that chose BACKEND also leaves
+    # FM_BACKEND_DETECT_SIGNAL for the meta's backend_detect= line below.
+    fm_backend_resolve
+    BACKEND=$FM_BACKEND_RESOLVED
+  fi
+
+  if [ "$BACKEND" = t3code ]; then
+    spawn_resolve_fresh_args
+    if [ -z "$ARG3" ]; then
+      spawn_resolve_default_harness
+    fi
+    if [ "${ARG3:-$HARNESS}" = codex ]; then
+      spawn_resolve_target
+      if [ "$KIND" = secondmate ]; then
+        PROJ_ABS=$(resolved_existing_dir "$FIRSTMATE_HOME")
+      else
+        PROJ_ABS=$(cd "$PROJ_ABS" && pwd -P)
+      fi
+      fm_backend_source t3code || exit 1
+      if ! fm_backend_t3code_codex_trusted "$PROJ_ABS" "$KIND"; then
+        echo "error: could not confirm that ${CODEX_HOME:-$HOME/.codex}/config.toml trusts $PROJ_ABS; Codex ignores an untrusted project's .codex/config.toml, so this T3 Codex thread would run without FM_TASK_ID, FM_TASK_INBOX, GOTMPDIR, and the core.hooksPath push guard Firstmate writes there; trust the project in the Codex configuration T3 uses ([projects.\"<main checkout>\"] trust_level = \"trusted\", see docs/t3code-backend.md#setup)" >&2
+        exit 1
+      fi
+    fi
+  fi
+fi
+
+[ -n "${FM_SPAWN_NO_GUARD:-}" ] || "$FM_ROOT/bin/fm-guard.sh" || true
+
 if [ "$RELAUNCH" -eq 1 ]; then
   SPAWN_CONTROL_LOCK="$STATE/.control-$ID.lock"
   control_owner=$(cat "$SPAWN_CONTROL_LOCK/pid" 2>/dev/null || true)
@@ -2463,6 +2585,10 @@ if [ "$KIND" = secondmate ]; then
     remote_spawn_rc=$?
   fi
   [ "$remote_spawn_rc" -eq 3 ] || exit "$remote_spawn_rc"
+  if [ "$REMOTE_SECONDMATE" -eq 1 ]; then
+    echo "error: secondmate $ID's remote route changed during spawn; retry with its current registration" >&2
+    exit 1
+  fi
 fi
 # Backend selection (data/fm-backend-design-d7): explicit --backend, else
 # FM_BACKEND env, else config/backend, else runtime auto-detection, else
@@ -2472,15 +2598,6 @@ fi
 # window_backend/fm_backend_of_meta already treat an absent backend= as tmux),
 # so the default path's meta stays byte-identical.
 if [ "$RELAUNCH" -eq 0 ]; then
-  if [ "$BACKEND_SET" -eq 1 ]; then
-    BACKEND=$BACKEND_ARG
-    FM_BACKEND_DETECT_SIGNAL=""
-  else
-    # Called directly so the one detection that chose BACKEND also leaves
-    # FM_BACKEND_DETECT_SIGNAL for the meta's backend_detect= line below.
-    fm_backend_resolve
-    BACKEND=$FM_BACKEND_RESOLVED
-  fi
   fm_backend_validate_spawn "$BACKEND" || exit 1
   fm_backend_source "$BACKEND" || exit 1
   if [ "$KIND" = secondmate ] && ! fm_backend_capable "$BACKEND" secondmate; then
@@ -2522,9 +2639,6 @@ if ! fm_lock_try_acquire "$SPAWN_TASK_LOCK"; then
   exit 1
 fi
 SPAWN_TASK_LOCK_HELD=1
-PROJ=
-ARG3=
-FIRSTMATE_HOME=
 RAW_LAUNCH=0
 
 # --relaunch adoption: every identity axis comes from the task's own validated
@@ -2746,29 +2860,9 @@ if [ "$RELAUNCH" -eq 1 ]; then
     echo "error: task $ID has no recorded harness; pass --harness to relaunch it" >&2
     exit 1
   }
-elif [ "$KIND" = secondmate ]; then
-  case "${POS[1]:-}" in
-  '' | claude | codex | opencode | pi | pi-signed | grok | kimi | cursor | gemini | muse | rovo | omp | agy | devin | commandcode | polytoken | cortex | kiro | hermes | abacusai)
-    ARG3=${POS[1]:-}
-    ;;
-  *' '*)
-    if [ "${#POS[@]}" -gt 2 ] || [ -d "${POS[1]}" ]; then
-      FIRSTMATE_HOME=${POS[1]}
-      ARG3=${POS[2]:-}
-    else
-      ARG3=${POS[1]}
-    fi
-    ;;
-  *)
-    FIRSTMATE_HOME=${POS[1]}
-    ARG3=${POS[2]:-}
-    ;;
-  esac
-else
-  PROJ=${POS[1]}
-  ARG3=${POS[2]:-}
+elif [ "$BACKEND" != t3code ]; then
+  spawn_resolve_fresh_args
 fi
-[ -z "$HARNESS_ARG" ] || ARG3=$HARNESS_ARG
 
 spawn_treehouse() {
   if [ -n "$SPAWN_TREEHOUSE_ROOT" ]; then
@@ -3326,17 +3420,7 @@ case "$ARG3" in
   # config/secondmate-harness keeps governing secondmate launches across restarts.
   # The launch_template lookup below is the unverified-adapter guard for both
   # kinds: a harness with no template aborts the spawn.
-  if [ "$KIND" = secondmate ]; then
-    HARNESS=$("$FM_ROOT/bin/fm-harness.sh" secondmate "$ID")
-    harness_src='config/secondmate-harness (falling back to config/crew-harness)'
-  else
-    if [ -f "$CONFIG/crew-dispatch.json" ]; then
-      echo "error: config/crew-dispatch.json is active - pass an explicit harness resolved from the dispatch rules (the consultation backstop, so the rules are never silently skipped)." >&2
-      exit 1
-    fi
-    HARNESS=$("$FM_ROOT/bin/fm-harness.sh" crew)
-    harness_src='config/crew-harness'
-  fi
+  [ -n "$HARNESS" ] || spawn_resolve_default_harness
   LAUNCH=$(launch_template "$HARNESS" "$KIND") || {
     echo "error: no launch template for harness '$HARNESS' (from $harness_src or detection); pass a raw launch command to use an unverified adapter" >&2
     exit 1
@@ -3701,10 +3785,6 @@ if [ -n "$WORKER_ACCOUNT" ] && [ "$HARNESS" = claude ]; then
     unset CLAUDE_CONFIG_DIR
   fi
 fi
-
-secondmate_registry_value() {
-  secondmate_registry_field "$DATA/secondmates.md" "$1" "$2"
-}
 
 resolve_kimi_binary() {
   local candidate dir fallback
@@ -4235,23 +4315,6 @@ claude_add_dirs_flag() {  # <kind> <state-dir> <data-dir> <code-root> <task-id>
   printf '%s' "$out"
 }
 
-resolved_existing_dir() {
-  local path=$1
-  [ -d "$path" ] || {
-    echo "error: firstmate home does not exist or is not a directory: $path" >&2
-    return 1
-  }
-  cd "$path" && pwd -P
-}
-
-resolve_project_dir_arg() {
-  local path=$1
-  case "$path" in
-  projects/*) printf '%s/%s\n' "$PROJECTS" "${path#projects/}" ;;
-  *) printf '%s\n' "$path" ;;
-  esac
-}
-
 path_is_ancestor_of() {
   local ancestor=$1 path=$2
   [ -n "$ancestor" ] || return 1
@@ -4348,27 +4411,13 @@ validate_firstmate_operational_dirs() {
   done
 }
 
-if [ "$KIND" = secondmate ]; then
-  if [ -z "$FIRSTMATE_HOME" ] && { [ -e "$STATE/$ID.meta" ] || [ -L "$STATE/$ID.meta" ]; }; then
-    fm_backlog_record_present "$STATE/$ID.meta" "task record" "$STATE" || {
-      echo "error: secondmate task record is unsafe: $FM_BACKLOG_TRANSITION_ERROR" >&2
-      exit 1
-    }
-    FIRSTMATE_HOME=$(grep '^home=' "$STATE/$ID.meta" | cut -d= -f2- || true)
-  fi
-  if [ -z "$FIRSTMATE_HOME" ]; then
-    FIRSTMATE_HOME=$(secondmate_registry_value "$ID" home || true)
-  fi
+if [ -z "$PROJ_ABS" ]; then
+  spawn_resolve_target
 fi
-
 if [ "$KIND" = secondmate ]; then
-  [ -n "$FIRSTMATE_HOME" ] || {
-    echo "error: no firstmate home supplied or registered for $ID" >&2
-    exit 1
-  }
-  PROJ_ABS=$(validate_firstmate_home_for_spawn "$ID" "$FIRSTMATE_HOME")
+  PROJ_ABS=$(validate_firstmate_home_for_spawn "$ID" "${PROJ_ABS:-$FIRSTMATE_HOME}")
   if [ -e "$DATA/secondmates.md" ] || [ -L "$DATA/secondmates.md" ]; then
-    if ! secondmate_registry_validate_bindings "$DATA/secondmates.md" resolve_path "$ID" "$FIRSTMATE_HOME"; then
+    if ! secondmate_registry_validate_bindings "$DATA/secondmates.md" resolve_path "$ID" "$PROJ_ABS"; then
       echo "error: $SECONDMATE_REGISTRY_ERROR" >&2
       exit 1
     fi
@@ -4428,7 +4477,6 @@ if [ "$KIND" = secondmate ]; then
     BRIEF="$DATA/$ID/brief.md"
   fi
 else
-  PROJ_ABS="$(cd "$(resolve_project_dir_arg "$PROJ")" && pwd)"
   WT=""
   BRIEF="$DATA/$ID/brief.md"
 fi
@@ -5648,10 +5696,6 @@ EOF
     # directory this checkout is.
     if [ "$HARNESS" = codex ] && { [ "$KIND" = secondmate ] || git -C "$PROJ_ABS" ls-files --error-unmatch .codex/config.toml >/dev/null 2>&1; }; then
       "$SCRIPT_DIR/fm-t3code-codex-env.sh" check "$PROJ_ABS" || exit 1
-    fi
-    if [ "$HARNESS" = codex ] && ! fm_backend_t3code_codex_trusted "$PROJ_ABS" "$KIND"; then
-      echo "error: could not confirm that ${CODEX_HOME:-$HOME/.codex}/config.toml trusts $PROJ_ABS; Codex ignores an untrusted project's .codex/config.toml, so this T3 Codex thread would run without FM_TASK_ID, FM_TASK_INBOX, GOTMPDIR, and the core.hooksPath push guard Firstmate writes there; trust the project in the Codex configuration T3 uses ([projects.\"<main checkout>\"] trust_level = \"trusted\", see docs/t3code-backend.md#setup)" >&2
-      exit 1
     fi
     if [ "$HARNESS" = claude ] && [ "$KIND" != secondmate ] && git -C "$PROJ_ABS" ls-files --error-unmatch CLAUDE.local.md >/dev/null 2>&1; then
       echo "error: $PROJ_ABS tracks CLAUDE.local.md, which backend=t3code writes as the Claude task-worker channel statement; refusing to overwrite project instructions" >&2

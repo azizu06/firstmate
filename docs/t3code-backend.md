@@ -20,7 +20,7 @@ Prerequisites:
 - For `codex` tasks, Codex trust for each project (the home, for a secondmate) in the Codex configuration T3's Codex provider instance runs with, by default the server user's `~/.codex/config.toml`: a `[projects."<main checkout>"]` table with `trust_level = "trusted"`.
   Codex applies a project's `.codex/config.toml`, which carries a Codex thread's [per-directory environment](#per-directory-harness-environment), only in a trusted project.
   Trusting a project's main checkout covers its Treehouse worktrees; trusting a parent directory does not.
-  A `codex` spawn refuses before any T3 or Treehouse mutation if it cannot confirm trust in `${CODEX_HOME:-~/.codex}/config.toml` on the spawning host.
+  A `codex` spawn refuses before any writes if it cannot confirm trust in `${CODEX_HOME:-~/.codex}/config.toml` on the spawning host. The check precedes watcher bookkeeping, locks, launch-brief publication, secondmate preparation, and T3 or Treehouse calls.
   Reading this file requires Python 3.11+ with `tomllib`. If T3 uses a different Codex home, point `CODEX_HOME` at that configuration directory when spawning.
 - The universal harness and toolchain requirements in [`configuration.md`](configuration.md#toolchain).
 

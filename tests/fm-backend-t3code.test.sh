@@ -1713,8 +1713,9 @@ test_spawn_codex_scout_writes_toml_env_with_traceparent() {
 # own path.
 test_spawn_codex_requires_project_trust() {
   local proj wt data state id out rc fb codex_home trust linked
+  local -a target
   t3_require_tomllib test_spawn_codex_requires_project_trust || return 0
-  for trust in absent project; do
+  for trust in absent absent-batch project; do
     id=$(t3_uid "t3trust$trust")
     t3_task_id "$id"
     t3_case "spawn-codex-trust-$trust"
@@ -1722,17 +1723,20 @@ test_spawn_codex_requires_project_trust() {
     codex_home="$CASE_DIR/codex-home"
     fm_git_worktree "$proj" "$wt" "fm/$id"
     mkdir -p "$data/$id" "$state" "$CASE_DIR/home/state" "$codex_home"
-    [ "$trust" = absent ] || printf '[projects."%s"]\ntrust_level = "trusted"\n' "$(cd -P "$proj" && pwd)" > "$codex_home/config.toml"
+    [ "$trust" != project ] || printf '[projects."%s"]\ntrust_level = "trusted"\n' "$(cd -P "$proj" && pwd)" > "$codex_home/config.toml"
     write_spawn_brief "$data" "$id"
     touch "$state/.last-watcher-beat"
+    printf 'previous episode\n' > "$state/.guard-watcher-stale-banner"
     if [ "$trust" = project ]; then
       FM_T3_PROJ="$proj" t3_world_set 'w.projects[0].workspaceRoot = process.env.FM_T3_PROJ'
     fi
+    target=("$id" "$proj")
+    [ "$trust" != absent-batch ] || target=("$id=$proj")
     fb=$(make_treehouse_fakebin "$CASE_DIR")
-    out=$( HOME="$SPAWN_HOME" CODEX_HOME="$codex_home" PATH="$fb:$PATH" FM_T3_TREEHOUSE_LOG="$LOG" FM_T3_TREEHOUSE_WT="$wt" \
+    out=$( env -u FM_SPAWN_NO_GUARD HOME="$SPAWN_HOME" CODEX_HOME="$codex_home" PATH="$fb:$PATH" FM_T3_TREEHOUSE_LOG="$LOG" FM_T3_TREEHOUSE_WT="$wt" \
       FM_ROOT_OVERRIDE="$ROOT" FM_HOME="$CASE_DIR/home" FM_STATE_OVERRIDE="$state" FM_DATA_OVERRIDE="$data" FM_CONFIG_OVERRIDE="$CONFIG" \
-      FM_PROJECTS_OVERRIDE="$CASE_DIR/unused-projects" FM_SPAWN_NO_GUARD=1 \
-      "$ROOT/bin/fm-spawn.sh" "$id" "$proj" codex --scout --model gpt-5.6-sol --backend t3code 2>&1 ); rc=$?
+      FM_PROJECTS_OVERRIDE="$CASE_DIR/unused-projects" \
+      "$ROOT/bin/fm-spawn.sh" "${target[@]}" --harness codex --scout --model gpt-5.6-sol --backend t3code 2>&1 ); rc=$?
     if [ "$trust" = project ]; then
       expect_code 0 "$rc" "a trusted Codex project must still launch"$'\n'"$out"
       assert_equals "t3_thread_launch t3_thread_send" "$(t3_dispatch_types)" "a trusted scout must launch and receive its brief"
@@ -1744,6 +1748,8 @@ test_spawn_codex_requires_project_trust() {
       assert_equals "" "$(t3_dispatch_types)" "missing trust must refuse before any T3 mutation"
       assert_equals 0 "$(t3_log_line_of 'r.tool === "treehouse"')" "missing trust must refuse before a Treehouse lease"
       assert_absent "$state/$id.meta" "a refused spawn must not register a task"
+      assert_absent "$data/$id/launch-brief.md" "a refused scout must not publish a launch brief"
+      assert_equals 'previous episode' "$(cat "$state/.guard-watcher-stale-banner")" "a refused scout must leave the watcher marker untouched"
     fi
   done
   linked="$CASE_DIR/linked-checkout"
@@ -1756,7 +1762,7 @@ test_spawn_codex_requires_project_trust() {
   codex_trusts "$linked" "$linked" scout && fail "a linked checkout trusted only by its own path must not confirm a worker's trust"
   codex_trusts "$proj" "$linked" ship || fail "the main checkout's trust must confirm a worker spawned from its linked checkout"
   codex_trusts "$linked" "$linked" secondmate || fail "a secondmate home trusted by its own path must confirm its trust"
-  pass "fm-spawn.sh --backend t3code codex: refuses before T3 or Treehouse mutation without confirmed project trust"
+  pass "fm-spawn.sh --backend t3code codex: refuses without publishing a brief, touching the watcher marker, or mutating T3 or Treehouse"
 }
 
 # A seeded secondmate home on its own git branch, with the charter the launch
@@ -1773,6 +1779,34 @@ make_t3_secondmate_home() {  # <home> <id>
   git -C "$home" init -q -b sm/home
   git -C "$home" add -A
   git -C "$home" -c user.name=t -c user.email=t@example.invalid commit -qm seed
+}
+
+test_spawn_codex_secondmate_refuses_before_preparation() {
+  local id home state state_mtime out
+  t3_require_tomllib test_spawn_codex_secondmate_refuses_before_preparation || return 0
+  id=$(t3_uid t3smtrust)
+  t3_case spawn-secondmate-codex-untrusted
+  home="$CASE_DIR/sm-home"
+  state="$CASE_DIR/home/state"
+  make_t3_secondmate_home "$home" "$id"
+  mkdir -p "$state" "$CASE_DIR/home/data" "$T3_SPAWN_CODEX_HOME"
+  touch -t 200001010000 "$state"
+  state_mtime=$("$T3_PYTHON" -c 'import os, sys; print(os.stat(sys.argv[1]).st_mtime_ns)' "$state") || fail "could not read parent state mtime"
+  printf -- '- %s - fixture domain (home: %s; scope: fixture; projects: sample; added 2026-12-25)\n' \
+    "$id" "$home" > "$CASE_DIR/home/data/secondmates.md"
+  printf 't3code\n' > "$CONFIG/backend"
+  printf 'codex\n' > "$CONFIG/secondmate-harness"
+  out=$(env -u FM_BACKEND -u FM_SPAWN_NO_GUARD HOME="$SPAWN_HOME" CODEX_HOME="$T3_SPAWN_CODEX_HOME" \
+    FM_SKIP_SECONDMATE_SYNC=1 FM_SKIP_SECONDMATE_INHERIT=1 \
+    FM_ROOT_OVERRIDE="$ROOT" FM_HOME="$CASE_DIR/home" FM_STATE_OVERRIDE="$state" FM_DATA_OVERRIDE="$CASE_DIR/home/data" \
+    FM_CONFIG_OVERRIDE="$CONFIG" FM_PROJECTS_OVERRIDE="$CASE_DIR/home/projects" \
+    "$ROOT/bin/fm-spawn.sh" "$id" --model gpt-5.6-sol --secondmate 2>&1)
+  expect_code 1 $? "missing Codex trust must refuse a secondmate spawn"$'\n'"$out"
+  assert_contains "$out" "error: could not confirm that $T3_SPAWN_CODEX_HOME/config.toml trusts $home" "the refusal must name the secondmate home"
+  assert_equals "" "$(t3_dispatch_types)" "a refused secondmate must not mutate T3"
+  assert_absent "$home/state" "a refused secondmate must not create its home state directory"
+  assert_equals "$state_mtime" "$("$T3_PYTHON" -c 'import os, sys; print(os.stat(sys.argv[1]).st_mtime_ns)' "$state")" "a refused secondmate must not create locks or metadata in parent state"
+  pass "fm-spawn.sh --secondmate: configured T3 Codex refuses without preparing either home"
 }
 
 # spawn_t3_secondmate <id> <home> <harness> <model> -> spawn output; status in $?
@@ -2931,6 +2965,7 @@ test_codex_worker_ignores_untracked_config_in_main_checkout
 test_provider_workers
 test_spawn_codex_scout_writes_toml_env_with_traceparent
 test_spawn_codex_requires_project_trust
+test_spawn_codex_secondmate_refuses_before_preparation
 test_spawn_secondmate_runs_thread_in_home_with_env
 test_spawn_codex_secondmate_writes_toml_env
 test_spawn_refuses_t3code_when_token_rejected
