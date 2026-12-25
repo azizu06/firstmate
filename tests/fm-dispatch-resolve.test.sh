@@ -2281,17 +2281,22 @@ assert_equals "  candidate: claude:sonnet  provider=claude  scope=all_models  re
 pass "without an account list the resolver output and quota reads are unchanged"
 cp "$BASE_RULES" "$RULES"
 cp "$QUOTA" "$ACCT_QUOTA"
-# --- devin included_quota ranks without an explicit provider -----------------
+# --- devin: priced lines rank on included_quota, Free lines draw on no window --
 reset_log
 DEVIN_RULES="$TMP_ROOT/devin-rules.json"
 DEVIN_QUOTA="$TMP_ROOT/devin-quota.json"
+DEVIN_FREE_UNRANKED='candidate: devin:swe-2-medium  provider=devin  -> eligible, unranked: no applicable quota row for provider devin: disclosed uncertainty'
+DEVIN_MODELLESS_UNRANKED='candidate: devin:-  provider=devin  -> eligible, unranked: no applicable quota row for provider devin: disclosed uncertainty'
+DEVIN_PRICED_APPROVAL='  reason: devin:fusion-claude-fable-5-1-high-sidekick-swe-2-medium is not a Free Devin SWE line: a priced Devin launch requires the captain'"'"'s explicit approval before dispatch and is allowed only when the native Claude or Codex quota is exhausted'
 cat > "$DEVIN_RULES" <<'JSON'
 {
   "rules": [
     {
-      "when": "Included SWE-2 work.",
+      "when": "Devin work.",
       "use": [
         { "harness": "devin", "model": "swe-2-medium" },
+        { "harness": "devin" },
+        { "harness": "devin", "model": "fusion-claude-fable-5-1-high-sidekick-swe-2-medium" },
         { "harness": "claude", "model": "sonnet", "effort": "high" }
       ]
     }
@@ -2309,17 +2314,129 @@ jq '.providers += [{"provider":"devin","state":{"status":"fresh"},"quotaSemantic
   {"scope":"included_quota","status":"known","effectivePercentRemaining":100,"runway":{"status":"through_reset"},"selection":{"spendPriority":12.9}}
 ]}}]' "$QUOTA" > "$DEVIN_QUOTA"
 TYPESAFE_API_KEY=$KEY QUOTA_AXI_FIXTURE="$DEVIN_QUOTA" run code out err "$BRIEF"
-assert_contains "$out" '  status: clear' "devin included quota resolves"
-assert_contains "$out" 'candidate: devin:swe-2-medium  provider=devin  scope=included_quota  remaining=100%  spendPriority=12.9  runway=through_reset  -> eligible' "included_quota is the devin plan window"
-assert_contains "$out" "  profile: --harness 'devin' --model 'swe-2-medium'" "the included window outranks a tighter provider"
+assert_contains "$out" '  status: escalate' "a winning priced devin line escalates"
+assert_contains "$out" "$DEVIN_PRICED_APPROVAL" "the escalation names the priced Devin approval gate"
+assert_not_contains "$out" '  profile:' "a priced devin pick emits no dispatchable profile"
+assert_contains "$out" "$DEVIN_FREE_UNRANKED" "a Free SWE-2 line draws on no included_quota row"
+assert_contains "$out" "$DEVIN_MODELLESS_UNRANKED" "a devin profile with no model draws on no included_quota row"
+assert_contains "$out" 'candidate: devin:fusion-claude-fable-5-1-high-sidekick-swe-2-medium  provider=devin  scope=included_quota  remaining=100%  spendPriority=12.9  runway=through_reset  -> eligible' "a priced devin line ranks on included_quota"
 
 DEVIN_EXHAUSTED="$TMP_ROOT/devin-exhausted.json"
 jq '(.providers[] | select(.provider == "devin") | .quotaSemantics.effectiveAvailability[] | select(.scope == "included_quota")) |= (.effectivePercentRemaining = 0 | .runway.status = "exhausted_now")' "$DEVIN_QUOTA" > "$DEVIN_EXHAUSTED"
 TYPESAFE_API_KEY=$KEY QUOTA_AXI_FIXTURE="$DEVIN_EXHAUSTED" run code out err "$BRIEF"
-assert_contains "$out" 'candidate: devin:swe-2-medium  provider=devin  scope=included_quota  remaining=0%  spendPriority=-  runway=exhausted_now  -> not eligible: runway exhausted_now at included_quota' "an exhausted included window vetoes devin"
+assert_contains "$out" "$DEVIN_FREE_UNRANKED" "an exhausted included window never vetoes a Free SWE-2 line"
+assert_contains "$out" "$DEVIN_MODELLESS_UNRANKED" "an exhausted included window never vetoes a devin profile with no model"
+assert_contains "$out" 'candidate: devin:fusion-claude-fable-5-1-high-sidekick-swe-2-medium  provider=devin  scope=included_quota  remaining=0%  spendPriority=-  runway=exhausted_now  -> not eligible: runway exhausted_now at included_quota' "an exhausted included window vetoes a priced devin line"
 assert_contains "$out" "  profile: --harness 'claude' --model 'sonnet' --effort 'high'" "a healthy other provider still clears"
+
+jq '.shared_quota = true | .rules[0].use |= [.[2], .[0], .[3]]' "$DEVIN_RULES" > "$RULES"
+reset_log
+TYPESAFE_API_KEY=$KEY run code out err "$BRIEF"
+assert_contains "$out" '  status: escalate' "shared-quota never clears a priced devin line"
+assert_contains "$out" "$DEVIN_PRICED_APPROVAL" "shared-quota names the priced Devin approval gate"
+assert_not_contains "$out" '  profile:' "shared-quota emits no profile for a priced devin line"
+jq '.shared_quota = true' "$DEVIN_RULES" > "$RULES"
+TYPESAFE_API_KEY=$KEY run code out err "$BRIEF"
+assert_contains "$out" '  status: clear' "shared-quota clears a Free devin line"
+assert_contains "$out" "  profile: --harness 'devin' --model 'swe-2-medium'" "shared-quota dispatches the first declared Free devin line"
+
+DEVIN_PREFIXED_APPROVAL='  reason: devin:acme/swe-2-max is not a Free Devin SWE line: a priced Devin launch requires the captain'"'"'s explicit approval before dispatch and is allowed only when the native Claude or Codex quota is exhausted'
+jq '.rules[0].use |= [.[0], {"harness":"devin","model":"acme/swe-2-max"}, .[3]]' "$DEVIN_RULES" > "$RULES"
+TYPESAFE_API_KEY=$KEY QUOTA_AXI_FIXTURE="$DEVIN_QUOTA" run code out err "$BRIEF"
+assert_contains "$out" 'candidate: devin:acme/swe-2-max  provider=devin  scope=included_quota  remaining=100%  spendPriority=12.9  runway=through_reset  -> eligible' "a prefixed swe-2 id ranks on included_quota"
+assert_contains "$out" '  status: escalate' "a winning prefixed swe-2 id escalates"
+assert_contains "$out" "$DEVIN_PREFIXED_APPROVAL" "a prefixed swe-2 id names the priced Devin approval gate"
+assert_not_contains "$out" '  profile:' "a prefixed swe-2 id emits no dispatchable profile"
+jq '.shared_quota = true | .rules[0].use |= [{"harness":"devin","model":"acme/swe-2-max"}] + .' "$DEVIN_RULES" > "$RULES"
+TYPESAFE_API_KEY=$KEY run code out err "$BRIEF"
+assert_contains "$out" '  status: escalate' "shared-quota never clears a prefixed swe-2 id"
+assert_contains "$out" "$DEVIN_PREFIXED_APPROVAL" "shared-quota names the priced Devin approval gate for a prefixed swe-2 id"
+assert_not_contains "$out" '  profile:' "shared-quota emits no profile for a prefixed swe-2 id"
+DEVIN_PI_MODEL='devin/fusion-claude-fable-5-1-high-sidekick-swe-2-medium'
+jq --arg m "$DEVIN_PI_MODEL" '.rules[0].use |= [{"harness":"pi","model":$m,"provider":"devin"}, .[3]]' "$DEVIN_RULES" > "$RULES"
+TYPESAFE_API_KEY=$KEY QUOTA_AXI_FIXTURE="$DEVIN_QUOTA" run code out err "$BRIEF"
+expect_code 0 "$code" "a pi provider-devin lane exits 0"
+assert_contains "$out" "candidate: pi:$DEVIN_PI_MODEL  provider=devin  -> eligible, unranked: no applicable quota row for provider devin: disclosed uncertainty" "a pi lane declaring provider devin draws on no included_quota row"
+assert_not_contains "$out" "candidate: pi:$DEVIN_PI_MODEL  provider=devin  scope=included_quota" "a pi lane declaring provider devin never ranks on included_quota"
+assert_contains "$out" '  status: clear' "a pi provider-devin lane leaves the other candidate to clear"
+assert_contains "$out" "  profile: --harness 'claude' --model 'sonnet' --effort 'high'" "the ranked claude candidate is chosen over an unranked pi provider-devin lane"
+assert_not_contains "$out" "--harness 'pi'" "an unranked pi provider-devin lane is never the chosen profile"
+
+jq --arg m "$DEVIN_PI_MODEL" '
+  .rules[0].use |= (
+    map(if .harness == "devin" then .quota_scope = "included_quota" else . end)
+    + [{"harness":"pi","model":$m,"provider":"devin","quota_scope":"included_quota"}]
+  )
+' "$DEVIN_RULES" > "$RULES"
+DEVIN_SCOPE_UNRANKED='provider=devin  scope=included_quota  remaining=-%  spendPriority=-  runway=-  -> eligible, unranked: declared quota_scope included_quota has no quota row for provider devin: not rankable'
+for snapshot in "$DEVIN_QUOTA" "$DEVIN_EXHAUSTED"; do
+  TYPESAFE_API_KEY=$KEY QUOTA_AXI_FIXTURE="$snapshot" run code out err "$BRIEF"
+  expect_code 0 "$code" "explicit included_quota profiles exit 0"
+  assert_contains "$out" "candidate: devin:swe-2-medium  $DEVIN_SCOPE_UNRANKED" "an explicit included_quota never binds the plan window to Free Devin"
+  assert_contains "$out" "candidate: devin:-  $DEVIN_SCOPE_UNRANKED" "an explicit included_quota never binds the plan window to modelless Devin"
+  assert_contains "$out" "candidate: pi:$DEVIN_PI_MODEL  $DEVIN_SCOPE_UNRANKED" "an explicit included_quota never binds the plan window to Pi"
+  if [ "$snapshot" = "$DEVIN_QUOTA" ]; then
+    assert_contains "$out" "$DEVIN_PRICED_APPROVAL" "a winning explicit priced Devin profile still escalates"
+  else
+    assert_contains "$out" "  profile: --harness 'claude' --model 'sonnet' --effort 'high'" "an exhausted included window still vetoes the explicit priced Devin profile"
+  fi
+done
+pass "an explicit included_quota respects the Devin exemptions for both healthy and exhausted windows"
+
+DEVIN_CURRENT_RULES="$TMP_ROOT/devin-current-rules.json"
+jq '.rules[0].use = [
+  {"harness":"devin","model":"swe-2-high"},
+  {"harness":"devin","model":"swe-2-medium"},
+  {"harness":"devin","model":"swe-2-max"},
+  {"harness":"devin","model":"swe-2-1"},
+  {"harness":"devin","model":"swe-2-1-low"},
+  {"harness":"devin","model":"swe-2-1-medium"},
+  {"harness":"devin","model":"swe-2-1-high"},
+  {"harness":"devin","model":"swe-2-1-xhigh"},
+  {"harness":"devin","model":"swe-2-1-max"},
+  {"harness":"devin","model":"swe-2-flash-medium"},
+  {"harness":"devin","model":"swe-2-flash-high"},
+  {"harness":"devin","model":"swe-2-flash-max"},
+  {"harness":"devin"},
+  {"harness":"devin","model":"fusion-claude-fable-5-1-high-sidekick-swe-2-medium"},
+  {"harness":"claude","model":"sonnet","effort":"high"}
+]' "$DEVIN_RULES" > "$DEVIN_CURRENT_RULES"
+cp "$DEVIN_CURRENT_RULES" "$RULES"
+TYPESAFE_API_KEY=$KEY QUOTA_AXI_FIXTURE="$DEVIN_QUOTA" run code out err "$BRIEF"
+expect_code 0 "$code" "the current ordinary Free Devin ids resolve without error"
+DEVIN_FREE_MODELS=(
+  swe-2-high swe-2-medium swe-2-max
+  swe-2-1 swe-2-1-low swe-2-1-medium swe-2-1-high swe-2-1-xhigh swe-2-1-max
+  swe-2-flash-medium swe-2-flash-high swe-2-flash-max
+)
+for devin_model in "${DEVIN_FREE_MODELS[@]}"; do
+  assert_contains "$out" "candidate: devin:$devin_model  provider=devin  -> eligible, unranked: no applicable quota row for provider devin: disclosed uncertainty" "current Free Devin id $devin_model draws on no included_quota row"
+done
+assert_contains "$out" "$DEVIN_MODELLESS_UNRANKED" "the current modelless Devin profile still draws on no included_quota row"
+assert_contains "$out" '  status: escalate' "the priced Fusion candidate still wins and escalates among current Free ids"
+assert_contains "$out" "$DEVIN_PRICED_APPROVAL" "the current Free-id rule still names the priced Devin approval gate"
+
+for devin_model in swe-2-1 swe-2-flash-max; do
+  jq --arg model "$devin_model" '
+    .shared_quota = true | .rules[0].use |= map(select(.model == $model))
+  ' "$DEVIN_CURRENT_RULES" > "$RULES"
+  TYPESAFE_API_KEY=$KEY run code out err "$BRIEF"
+  expect_code 0 "$code" "shared-quota resolves Free Devin id $devin_model"
+  assert_contains "$out" '  status: clear' "shared-quota clears Free Devin id $devin_model"
+  assert_contains "$out" "  profile: --harness 'devin' --model '$devin_model'" "shared-quota emits the profile for Free Devin id $devin_model"
+done
+
+jq '.rules[0].use |= map(if .model == "fusion-claude-fable-5-1-high-sidekick-swe-2-medium" then .model = "swe-2-1-medium-lightning" else . end)' "$DEVIN_CURRENT_RULES" > "$RULES"
+DEVIN_LIGHTNING_APPROVAL='  reason: devin:swe-2-1-medium-lightning is not a Free Devin SWE line: a priced Devin launch requires the captain'"'"'s explicit approval before dispatch and is allowed only when the native Claude or Codex quota is exhausted'
+TYPESAFE_API_KEY=$KEY QUOTA_AXI_FIXTURE="$DEVIN_QUOTA" run code out err "$BRIEF"
+expect_code 0 "$code" "a priced SWE-2.1 Lightning sibling resolves without error"
+assert_contains "$out" 'candidate: devin:swe-2-1-medium-lightning  provider=devin  scope=included_quota  remaining=100%  spendPriority=12.9  runway=through_reset  -> eligible' "a priced SWE-2.1 Lightning sibling ranks on included_quota"
+assert_contains "$out" '  status: escalate' "a winning priced SWE-2.1 Lightning sibling escalates"
+assert_contains "$out" "$DEVIN_LIGHTNING_APPROVAL" "a priced SWE-2.1 Lightning sibling names the priced Devin approval gate"
+assert_not_contains "$out" 'candidate: devin:swe-2-1-medium-lightning  provider=devin  -> eligible, unranked' "a priced SWE-2.1 Lightning sibling is never treated as an ordinary Free line"
+
 cp "$BASE_RULES" "$RULES"
 write_response "$RESPONSE" rule_4 0.9
-pass "devin maps to provider devin and ranks on included_quota"
+pass "devin ranks priced lines on included_quota but escalates them for approval, and keeps Free and modelless lines eligible"
 
 printf '# all fm-dispatch-resolve tests passed\n'

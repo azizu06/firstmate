@@ -119,7 +119,7 @@
 #   otherwise. fm-spawn.sh reads it as the task's dispatch decision.
 #   clear     -> pass the profile line to fm-spawn.sh unless you state a reason to override
 #   ambiguous -> confidence below the floor; decide as today from the probabilities
-#   escalate  -> the rule requires captain approval, no candidate is rankable, or a genuine tie
+#   escalate  -> the rule requires captain approval, the chosen harness devin line is not Free, no candidate is rankable, or a genuine tie
 #   error     -> API, network, response, quota-axi, or declared credential source failure; decide as today
 #   Every outcome exits 0 so an intake is never blocked by this tool.
 #   Exit 2 only for a usage or configuration error (unreadable brief, an
@@ -713,12 +713,18 @@ RESULT=$(jq -n --arg floor "$CONFIDENCE_FLOOR" --argjson lat "$LAT_MS" --arg non
   def lane_of($c): quota_lane($c.harness; $c.model);
   def measured($c; $p; $lane):
     (prov($c; $p; $lane) != null and (["known", "partial"] | index(prov($c; $p; $lane).quotaSemantics.status)) != null);
-  def applicable($c; $p; $lane; $m; $qs):
+  def devin_free($m): ([
+    "swe-2-high", "swe-2-medium", "swe-2-max",
+    "swe-2-1", "swe-2-1-low", "swe-2-1-medium", "swe-2-1-high", "swe-2-1-xhigh", "swe-2-1-max",
+    "swe-2-flash-medium", "swe-2-flash-high", "swe-2-flash-max"
+  ] | index($m)) != null;
+  def applicable($c; $p; $lane; $m; $qs; $h):
     (bare($m)) as $bare |
     [rows($c; $p; $lane)[] | select(
-      .scope == "all_models" or .scope == "all_products" or .scope == "included_quota" or
+      .scope == "all_models" or .scope == "all_products" or
+      (.scope == "included_quota" and $h == "devin" and $m != "" and (devin_free($m) | not)) or
       ($m != "" and (.scope == ("model:" + $bare) or .scope == ("product:" + $bare))) or
-      ($qs != null and .scope == $qs)
+      ($qs != null and .scope == $qs and .scope != "included_quota")
     )];
   def floor_state($f; $c; $p; $lane):
     if $f == null then "none"
@@ -744,7 +750,7 @@ RESULT=$(jq -n --arg floor "$CONFIDENCE_FLOOR" --argjson lat "$LAT_MS" --arg non
                 then "provider \($p) has no quota row for account \(if $lane == "" then "default" else $lane end)"
                 else "provider \($p) not in the quota snapshot" end)}
     else
-      (applicable($c; $p; $lane; ($c.model // ""); ($c.quota_scope // null))) as $rows |
+      (applicable($c; $p; $lane; ($c.model // ""); ($c.quota_scope // null); $c.harness)) as $rows |
       (evidence($rows)) as $bounds |
       (floor_state($c.floor; $c; $p; $lane)) as $profile_floor_state |
       if any($rows[]; (.runway.status // "") == "exhausted_now") then
@@ -874,6 +880,9 @@ RESULT=$(jq -n --arg floor "$CONFIDENCE_FLOOR" --argjson lat "$LAT_MS" --arg non
       (if $sq then ($elig | first) else ($elig | max_by(.spendPriority)) end) as $best |
       (if $sq then 1 else ([$elig[] | select(.spendPriority == $best.spendPriority)] | length) end) as $ties |
       if $ties > 1 then $ev + {status: "escalate", reason: "genuine spendPriority tie", note: $sel.note, candidates: $cands}
+      elif $best.profile.harness == "devin" and (devin_free($best.profile.model // "") | not) then $ev + {status: "escalate",
+        reason: "devin:\($best.profile.model // "-") is not a Free Devin SWE line: a priced Devin launch requires the captain'"'"'s explicit approval before dispatch and is allowed only when the native Claude or Codex quota is exhausted",
+        note: $sel.note, candidates: $cands}
       else $ev + {status: "clear", note: $sel.note, candidates: $cands, chosen: $best}
         + (if ($unranked | length) > 0 then
              {unranked_note: "\($unranked | length) eligible candidate(s) unranked (\([$unranked[].provider] | unique | join(", ")))"}
