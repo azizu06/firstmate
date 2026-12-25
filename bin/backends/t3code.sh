@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # bin/backends/t3code.sh - the T3 Code orchestration-server adapter.
 #
-# T3 owns the agent session (it launches Claude or Codex itself) while
+# T3 owns the agent session while
 # Treehouse still owns the task worktree. Firstmate drives the T3 server only
 # through its Orchestrator V2 `/mcp` endpoint, signed in as an OAuth
 # `mcp-client`; bin/fm-t3-mcp.mjs owns that transport, the credential, the
@@ -11,7 +11,8 @@
 #
 # Target string shape: the T3 thread id T3 assigned at launch.
 #
-# T3 sets environment variables per provider instance, never per thread, so
+# T3 sets environment variables per provider instance, never per thread.
+# Gemini and Devin use that environment alone. For Claude and Codex,
 # every fact firstmate would type into a pane before launch (GOTMPDIR,
 # COMPACT_ADVISER_DISABLE, FM_TASK_INBOX, the Git hook override, optional
 # LAVISH_AXI_HOST, FM_TASK_ID, TRACEPARENT,
@@ -24,7 +25,7 @@
 #   t3code-token      the mcp-client credential the captain's
 #                     `bin/fm-t3-mcp.mjs login` writes, mode 0600
 #   t3code-instances  optional `harness=instanceId` lines (claude=claudeAgent,
-#                     codex=codex by default)
+#                     codex=codex, gemini=antigravity, devin=acpRegistry_devin by default)
 
 # T3 has no composer, but the shared submit dispatcher in bin/fm-backend.sh
 # prepares and reads the composer dialog sink around every adapter, so this
@@ -93,7 +94,9 @@ fm_backend_t3code_instance_id() {  # <harness>
   case "$harness" in
     claude) value=claudeAgent ;;
     codex) value=codex ;;
-    *) echo "error: backend=t3code supports only the claude and codex harnesses, not '$harness'" >&2; return 1 ;;
+    gemini) value=antigravity ;;
+    devin) value=acpRegistry_devin ;;
+    *) echo "error: backend=t3code supports only the claude, codex, gemini and devin harnesses, not '$harness'" >&2; return 1 ;;
   esac
   file="$(fm_backend_t3code_config_dir)/t3code-instances"
   if [ -f "$file" ]; then
@@ -573,10 +576,7 @@ fm_backend_t3code_resume_failed() {  # <thread-id>
 }
 
 fm_backend_t3code_validate_harness() {  # <harness>
-  case "$1" in
-    claude|codex) return 0 ;;
-    *) echo "error: backend=t3code runs only the claude and codex harnesses, not '$1'" >&2; return 1 ;;
-  esac
+  fm_backend_t3code_instance_id "$1" >/dev/null
 }
 
 # fm_backend_t3code_codex_trusted: whether ${CODEX_HOME:-~/.codex}/config.toml

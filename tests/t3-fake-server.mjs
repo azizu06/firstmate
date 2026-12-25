@@ -82,6 +82,18 @@ const FAKE_PROVIDERS = [
       id, label: id, options: [select("reasoningEffort", ["low", "medium", "high", "xhigh"]), select("serviceTier", ["default", "priority"])],
     })),
   },
+  {
+    providerInstanceId: "antigravity", driverKind: "antigravity", constraints: [],
+    models: [{ id: "gemini-4-neon", options: [{ id: "thought_level", values: ["low", "medium", "high", "xhigh"] }] }],
+  },
+  {
+    providerInstanceId: "acpRegistry_devin", driverKind: "acpRegistry", constraints: [],
+    models: [{ id: "swe-2-1-medium", options: [
+      { id: "mode", values: ["accept-edits", "smart", "ask", "plan", "bypass"] },
+      { id: "thought_level", values: ["low", "medium", "high", "xhigh", "max"] },
+      { id: "speed", values: ["standard", "ultrafast"] },
+    ] }],
+  },
 ];
 
 const caseDir = () => readFileSync(args["case-file"], "utf8").trim();

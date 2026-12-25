@@ -351,6 +351,11 @@ test_model_selection_table() {
   out=$(t3_run 'fm_backend_t3code_model_selection claude default max proj-1')
   [ "$out" = '{"instanceId":"claudeAgent","model":"claude-sonnet-5","options":[{"id":"effort","value":"max"}]}' ] \
     || fail "model default should take the project default and still apply effort, got '$out'"
+  out=$(t3_run 'fm_backend_t3code_model_selection gemini gemini-4-neon max proj-1' 2>&1) && fail "Gemini Neon must refuse max"
+  assert_contains "$out" "option 'thought_level' value 'max'" "the model catalog limits thought_level"
+  t3_world_set 'w.projects[0].defaultModelSelection = { instanceId: "acpRegistry_devin", model: "swe-2-1-medium", options: [{ id: "mode", value: "ask" }, { id: "thought_level", value: "low" }, { id: "speed", value: "standard" }] }'
+  out=$(t3_run 'fm_backend_t3code_model_selection devin default max proj-1')
+  [ "$out" = '{"instanceId":"acpRegistry_devin","model":"swe-2-1-medium","options":[{"id":"mode","value":"ask"},{"id":"thought_level","value":"max"},{"id":"speed","value":"standard"}]}' ] || fail "Devin must preserve mode and speed, got $out"
   out=$(t3_run 'fm_backend_t3code_model_selection codex gpt-5.6-sol max proj-1' 2>&1) && fail "codex max must be refused"
   assert_contains "$out" "cannot pass effort 'max' to harness 'codex'" "the codex max refusal must name the harness and value"
   t3_world_set 'w.projects[0].defaultModelSelection = { instanceId: "codex", model: "gpt-5.6-sol", options: [{ id: "reasoningEffort", value: "low" }, { id: "serviceTier", value: "priority" }] }'
@@ -364,7 +369,7 @@ test_model_selection_table() {
   rm -f "$CONFIG/t3code-instances"
   t3_world_set 'w.projects[0].defaultModelSelection = { instanceId: "claudeAgent", model: "claude-sonnet-5" }'
   out=$(t3_run 'fm_backend_t3code_model_selection pi x high proj-1' 2>&1) && fail "a non-T3 harness must be refused"
-  assert_contains "$out" "only the claude and codex harnesses" "the harness refusal must name the supported set"
+  assert_contains "$out" "only the claude, codex, gemini and devin harnesses" "the harness refusal must name the supported set"
   t3_world_set 'w.projects[0].defaultModelSelection = null'
   out=$(t3_run 'fm_backend_t3code_model_selection claude default default proj-1' 2>&1) && fail "model default with no project default must be refused"
   assert_contains "$out" "has no default model; pass --model" "the default-model refusal must name the fix"
@@ -580,7 +585,7 @@ test_unreadable_thread_defers_like_busy() {
   # A previously idle hook record must not override native uncertainty.
   "$ROOT/bin/fm-busy-event.sh" arm "$state" worker --state idle --source claude-hook --event stop >/dev/null
   fm_write_meta "$state/worker.meta" "window=fm-worker" "backend=t3code" "t3_thread_id=thread-live" "harness=claude"
-  for harness in claude codex; do
+  for harness in claude codex gemini devin; do
     got=$(t3_run '. "$0/bin/fm-busy-lib.sh"; fm_busy_classify t3code thread-live "$1" worker "$2"' "$harness" "$state")
     [ "$got" = 'unknown t3code-native' ] || fail "$harness must preserve native uncertainty, got $got"
     got=$(t3_run '. "$0/bin/fm-pending-reply-lib.sh"; fm_pending_reply_backend_observation t3code thread-live fm-worker "$1"' "$harness")
@@ -846,7 +851,7 @@ test_harness_admission_and_typing_refusals() {
   [ ! -s "$LOG" ] || fail 'refused typing must not dispatch or read a thread'
   t3_run 'fm_backend_send_key t3code thread-live Enter' || fail 'runtime Enter remains a no-op'
   t3_run 'fm_backend_validate_harness t3code claude; fm_backend_validate_harness t3code codex' || fail 'T3 supported harnesses changed'
-  for op in opencode pi pi-signed grok kimi cursor gemini muse rovo omp agy devin; do
+  for op in opencode pi pi-signed grok kimi cursor muse rovo omp agy; do
     if out=$(t3_run 'fm_backend_validate_harness t3code "$1"' "$op" 2>&1); then fail "T3 must refuse harness $op"; fi
     assert_contains "$out" "not '$op'" 'harness refusal must name the unsupported adapter'
   done
@@ -1839,13 +1844,55 @@ t3_worker_setup() {
 
 # t3_worker_spawn <id> <harness> [spawn-arg ...] -> output; status in $?.
 t3_worker_spawn() {
+  t3_task_spawn "$1" "$2" --scout "${@:3}"
+}
+
+t3_task_spawn() {
   local id=$1 harness=$2 fb
   shift 2
   fb=$(make_treehouse_fakebin "$CASE_DIR")
   HOME="$SPAWN_HOME" CLAUDE_CONFIG_DIR='' PATH="$fb:$PATH" FM_T3_TREEHOUSE_LOG="$LOG" FM_T3_TREEHOUSE_WT="$WORKER_WT" \
     FM_ROOT_OVERRIDE="$ROOT" FM_HOME="$CASE_DIR/home" FM_STATE_OVERRIDE="$CASE_DIR/state" FM_DATA_OVERRIDE="$CASE_DIR/data" FM_CONFIG_OVERRIDE="$CONFIG" \
     FM_PROJECTS_OVERRIDE="$CASE_DIR/unused-projects" FM_SPAWN_NO_GUARD=1 \
-    "$ROOT/bin/fm-spawn.sh" "$id" "$WORKER_PROJ" "$harness" --scout --backend t3code "$@" 2>&1
+    "$ROOT/bin/fm-spawn.sh" "$id" "$WORKER_PROJ" "$harness" --backend t3code "$@" 2>&1
+}
+
+test_provider_worker() {
+  local harness=$1 instance=$2 model=$3 id out rc create
+  id=$(t3_uid "t3-$harness")
+  t3_case "spawn-$harness"
+  t3_worker_setup "$id"
+  out=$(t3_worker_spawn "$id" "$harness" --model "$model" --effort high); rc=$?
+  expect_code 0 "$rc" "$harness scout spawn failed: $out"
+  assert_contains "$out" "without Firstmate task variables or Git hooks" "warn about provider environment"
+  [ "$(t3_dispatch_types)" = "t3_thread_launch t3_thread_send" ] || fail "$harness must launch and receive its brief"
+  create=$(t3_log_line_of 'r.tool === "t3_thread_launch"')
+  [ "$(t3_request "$create" 'r.arguments.modelSelection')" = '{"instanceId":"'"$instance"'","model":"'"$model"'","options":[{"id":"thought_level","value":"high"}]}' ] || fail "wrong $harness selection"
+  assert_absent "$CASE_DIR/state/$id.devin-config.json" "T3 does not launch the Devin CLI"
+  assert_absent "$CASE_DIR/state/$id.gemini-settings.json" "T3 does not launch the Gemini CLI"
+  assert_absent "$CASE_DIR/state/$id.busy-gen" "T3 status replaces CLI busy hooks"
+  pass "T3 $harness scout launches on $instance with thought_level"
+
+  t3_case "external-$harness"
+  t3_worker_setup "$id"
+  printf -- '- spawn-project [direct-PR forge=external] - fixture (added 2026-01-01)\n' > "$CASE_DIR/data/projects.md"
+  printf '\nDelivery contract: mode=direct-PR forge=external\nShip branch: fm/%s\n' "$id" >> "$CASE_DIR/data/$id/brief.md"
+  out=$(t3_task_spawn "$id" "$harness" --mode direct-PR --yolo off --model "$model"); rc=$?
+  expect_code 1 "$rc" "$harness external ship must refuse"
+  assert_contains "$out" "required forge=external push guard" "refuse before an unguarded launch"
+  [ -z "$(t3_dispatch_types)" ] || fail "external refusal must precede dispatch"
+
+  t3_case "secondmate-$harness"
+  make_t3_secondmate_home "$CASE_DIR/sm-home" "$id"
+  out=$(spawn_t3_secondmate "$id" "$CASE_DIR/sm-home" "$harness" "$model"); rc=$?
+  expect_code 1 "$rc" "$harness secondmate must refuse"
+  assert_contains "$out" "cannot run a secondmate" "keep $harness worker-only"
+  [ -z "$(t3_dispatch_types)" ] || fail "secondmate refusal must precede dispatch"
+}
+
+test_provider_workers() {
+  test_provider_worker gemini antigravity gemini-4-neon
+  test_provider_worker devin acpRegistry_devin swe-2-1-medium
 }
 
 test_spawn_refuses_launch_settings_t3_cannot_honor() {  # <config-file> <content> <expected-error> [harness]
@@ -2789,6 +2836,7 @@ test_spawn_claude_refuses_worktree_symlink
 test_untracked_codex_config_is_preserved
 test_codex_cleanup_without_journal_needs_no_python
 test_codex_worker_ignores_untracked_config_in_main_checkout
+test_provider_workers
 test_spawn_codex_scout_writes_toml_env_with_traceparent
 test_spawn_codex_warns_unless_codex_trusts_the_project
 test_spawn_secondmate_runs_thread_in_home_with_env

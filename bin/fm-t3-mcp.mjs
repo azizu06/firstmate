@@ -30,15 +30,15 @@
 //   fm-t3-mcp.mjs project-read --project <id>
 //     That project's record (defaultModelSelection included); exit 3 with
 //     code project_not_found when T3 lists no live project with that id.
-//   fm-t3-mcp.mjs resolve-selection --harness <claude|codex> --instance <id>
+//   fm-t3-mcp.mjs resolve-selection --harness <claude|codex|gemini|devin> --instance <id>
 //       --model <slug|default> --effort <level|default> [--project <id>]
 //     The model selection a launch sends, resolved against T3's own catalog
 //     (orchestrator_capabilities): the instance must exist, be usable, and run
-//     the harness's driver (claude: claudeAgent, codex: codex); the model must
+//     the harness's driver; the model must
 //     be one that instance lists; model default takes the project's default
 //     selection, which must name the same instance. A non-default effort
-//     replaces only the driver's reasoning option (claude: effort, codex:
-//     reasoningEffort) and keeps every other default option; every option is
+//     replaces only the driver's reasoning option
+//     and keeps every other default option; every option is
 //     then checked against that model's descriptors. Exit 4 refuses.
 //   fm-t3-mcp.mjs launch --project <id> --title <title> --model-selection <json>
 //       [--worktree <abs-path>] [--branch <name>] [--message-file <file>]
@@ -208,6 +208,8 @@ const READ_LIMIT_MAX = 100;
 const DRIVERS = {
   claude: { driverKind: "claudeAgent", effortOption: "effort" },
   codex: { driverKind: "codex", effortOption: "reasoningEffort" },
+  gemini: { driverKind: "antigravity", effortOption: "thought_level" },
+  devin: { driverKind: "acpRegistry", effortOption: "thought_level" },
 };
 const REPEATABLE = new Set(["option", "thread", "escalated"]);
 // Every MCP session this invocation opened, ended when the verb returns.
@@ -776,7 +778,7 @@ function optionProblem(model, option) {
 async function resolveSelection(flags) {
   const harness = need(flags, "harness");
   const driver = DRIVERS[harness];
-  if (!driver) throw new Refusal("harness_unsupported", `backend=t3code supports only the claude and codex harnesses, not '${harness}'`);
+  if (!driver) throw new Refusal("harness_unsupported", `backend=t3code supports only the claude, codex, gemini and devin harnesses, not '${harness}'`);
   const instanceId = need(flags, "instance");
   const wantModel = need(flags, "model");
   const effort = need(flags, "effort");
