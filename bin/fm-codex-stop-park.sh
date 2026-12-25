@@ -103,6 +103,10 @@ verified_cli() {
   while IFS= read -r pid; do
     if [ -L "/proc/$pid/exe" ]; then
       executable=$(readlink "/proc/$pid/exe")
+    elif [ "$(uname -s)" = Darwin ]; then
+      # macOS comm can contain bare argv[0], even for a native Codex binary.
+      # Resolve the running ancestor through the kernel, never through PATH.
+      executable=$(python3 "$SCRIPT_DIR/fm-procinfo.py" --executable "$pid" 2>/dev/null) || return 1
     else
       executable=$(ps -o comm= -p "$pid" 2>/dev/null | sed 's/^[[:space:]]*//')
     fi

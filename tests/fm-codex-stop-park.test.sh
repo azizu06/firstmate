@@ -102,7 +102,7 @@ mkdir -p "$CODE/bin"
 git init -q "$CODE"
 git -C "$CODE" commit -q --allow-empty -m init
 : > "$CODE/AGENTS.md"
-cp "$ROOT/bin/fm-codex-stop-park.sh" "$ROOT/bin/fm-harness.sh" "$ROOT"/bin/*-lib.sh "$CODE/bin/"
+cp "$ROOT/bin/fm-codex-stop-park.sh" "$ROOT/bin/fm-harness.sh" "$ROOT/bin/fm-procinfo.py" "$ROOT"/bin/*-lib.sh "$CODE/bin/"
 PARK="$CODE/bin/fm-codex-stop-park.sh"
 
 # The arm fixture reads its behavior from the home: `wake` reports a signal at
@@ -905,6 +905,20 @@ test_session_start_waits_boundedly_for_a_held_claim() {
   pass "a held lock claim never delays a lock-owning session start and bounds a resume's wait without registering"
 }
 
+test_native_registration_with_bare_argv0() {
+  local home out
+  home=$(make_home bare-argv0 opted-in)
+  out=$(env PATH="$FAKE_DIR/bin:$PATH" FM_HOME="$home" PARK="$PARK" SESSION_ID="$SESSION_ID" \
+    bash -c 'exec -a codex "$1" -c '\''printf "%s\n" "$PPID" > "$FM_HOME/state/.lock"
+      printf "%s" "{\"session_id\":\"$SESSION_ID\",\"transcript_path\":\"$FM_HOME/transcript.jsonl\"}" | "$PARK" --session-start
+      "$PARK" --capable; echo "capable=$?"'\'' ' _ "$FAKE_CODEX" 2>&1)
+  assert_contains "$out" "capable=0" "a native Codex launched with bare argv[0] must register: $out"
+  assert_equals "$SESSION_ID" "$(sed -n 1p "$home/state/.codex-park-session" 2>/dev/null)" \
+    "registration must bind the real executable, not its display name"
+  pass "native registration works when argv[0] is a bare codex name"
+}
+
+test_native_registration_with_bare_argv0
 test_unconfigured_home_keeps_the_foreground_checkpoint
 test_version_gate_selects_supported_numeric_releases
 test_single_flight_claim_admits_one_park

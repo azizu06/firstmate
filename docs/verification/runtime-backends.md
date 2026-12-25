@@ -3932,6 +3932,19 @@ Selected exact output:
 ok - codex codex-cli 0.177.1: suspended consumer left the wake pending (unconfirmed)
 ```
 
+On 2026-12-21, the same app-server guard passed on macOS arm64 with `codex-cli 0.179.0` after resolving the running executable independently of its displayed argv[0].
+The portable regression launches the Codex fixture with bare argv[0] and verifies native registration without substituting a PATH binary.
+
+```sh
+bash bin/fm-test-run.sh tests/fm-codex-hook-layer-live-e2e.test.sh
+```
+
+```text
+ok - codex codex-cli 0.179.0: a session resumed in a replaced app-server re-registers its park, receives a decision written while no watcher ran exactly once, polls 15s with no model call, and receives one real wake
+ok - codex codex-cli 0.179.0: suspended consumer left the wake pending (unconfirmed)
+FM_TEST_SUMMARY total=1 failed=0 skipped_gate=0 duration_ms=93400
+```
+
 ## hc
 
 Measured on 2026-10-29 with `hc 0.1.13` on macOS (Darwin 27.0.0, `/bin/bash` 3.2.57), against private cores only: a unique `HC_SESSION`, `XDG_STATE_HOME` and `XDG_RUNTIME_DIR` under a short `/tmp/fmhc.*` directory, and `HC_TERMINAL_ID`, `HC_TERMINAL_SOCKET`, and `HC_SCOPE` unset.
