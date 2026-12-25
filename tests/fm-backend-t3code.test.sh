@@ -69,6 +69,7 @@ t3_case() {
   local name=$1 status=${2:-completed}
   CASE_DIR="$TMP_ROOT/$name"
   CONFIG="$CASE_DIR/config"
+  T3_SPAWN_CODEX_HOME="$CASE_DIR/spawn-codex-home"
   REPO="$CASE_DIR/repo"
   mkdir -p "$CONFIG" "$REPO"
   t3_fake_case "$CASE_DIR"
@@ -221,6 +222,15 @@ t3_require_tomllib() {  # <case-name>
   [ -z "$T3_PYTHON" ] || return 0
   printf 'note: %s skipped: no Python 3.11+ (tomllib) interpreter on PATH\n' "$1"
   return 1
+}
+
+# Seed the user-level trust store for a spawn fixture.
+t3_trust_codex_project() {  # <project-or-secondmate-home>
+  local project
+  project=$(cd -P "$1" && pwd) || fail "fixture's Codex project must exist"
+  mkdir -p "$T3_SPAWN_CODEX_HOME" || fail "could not create fixture Codex home"
+  printf '[projects."%s"]\ntrust_level = "trusted"\n' "$project" > "$T3_SPAWN_CODEX_HOME/config.toml" ||
+    fail "could not write fixture Codex trust"
 }
 
 # Parse the emitted configuration as TOML, as Codex does.
@@ -1382,7 +1392,8 @@ test_spawn_codex_preserves_tracked_codex_config() {
   touch "$state/.last-watcher-beat"
   FM_T3_PROJ="$proj" t3_world_set 'w.projects[0].workspaceRoot = process.env.FM_T3_PROJ'
   fb=$(make_treehouse_fakebin "$CASE_DIR")
-  out=$( HOME="$SPAWN_HOME" PATH="$fb:$PATH" FM_T3_TREEHOUSE_LOG="$LOG" FM_T3_TREEHOUSE_WT="$wt" \
+  t3_trust_codex_project "$proj"
+  out=$( HOME="$SPAWN_HOME" CODEX_HOME="$T3_SPAWN_CODEX_HOME" PATH="$fb:$PATH" FM_T3_TREEHOUSE_LOG="$LOG" FM_T3_TREEHOUSE_WT="$wt" \
     FM_ROOT_OVERRIDE="$ROOT" FM_HOME="$CASE_DIR/home" FM_STATE_OVERRIDE="$state" FM_DATA_OVERRIDE="$data" FM_CONFIG_OVERRIDE="$CONFIG" \
     FM_PROJECTS_OVERRIDE="$CASE_DIR/unused-projects" FM_SPAWN_NO_GUARD=1 \
     "$ROOT/bin/fm-spawn.sh" "$id" "$proj" codex --scout --model gpt-5.6-sol --backend t3code 2>&1 ); rc=$?
@@ -1533,6 +1544,7 @@ test_untracked_codex_config_is_preserved() {
 # so a personal Codex config there does not refuse the worker's spawn.
 test_codex_worker_ignores_untracked_config_in_main_checkout() {
   local id out rc
+  t3_require_tomllib test_codex_worker_ignores_untracked_config_in_main_checkout || return 0
   id=$(t3_uid t3codexmainz)
   t3_case codex-main-untracked
   t3_worker_setup "$id"
@@ -1671,7 +1683,8 @@ test_spawn_codex_scout_writes_toml_env_with_traceparent() {
   printf '%s on\n' "$$" > "$state/.trace-context-effective"
   FM_T3_PROJ="$proj" t3_world_set 'w.projects[0].workspaceRoot = process.env.FM_T3_PROJ'
   fb=$(make_treehouse_fakebin "$CASE_DIR")
-  out=$( HOME="$SPAWN_HOME" PATH="$fb:$PATH" FM_T3_TREEHOUSE_LOG="$LOG" FM_T3_TREEHOUSE_WT="$wt" \
+  t3_trust_codex_project "$proj"
+  out=$( HOME="$SPAWN_HOME" CODEX_HOME="$T3_SPAWN_CODEX_HOME" PATH="$fb:$PATH" FM_T3_TREEHOUSE_LOG="$LOG" FM_T3_TREEHOUSE_WT="$wt" \
     FM_ROOT_OVERRIDE="$ROOT" FM_HOME="$CASE_DIR/home" FM_STATE_OVERRIDE="$state" FM_DATA_OVERRIDE="$data" FM_CONFIG_OVERRIDE="$CONFIG" \
     FM_PROJECTS_OVERRIDE="$CASE_DIR/unused-projects" FM_SPAWN_NO_GUARD=1 \
     "$ROOT/bin/fm-spawn.sh" "$id" "$proj" codex --scout --model gpt-5.6-sol --backend t3code 2>&1 )
@@ -1694,14 +1707,13 @@ test_spawn_codex_scout_writes_toml_env_with_traceparent() {
 }
 
 # Codex applies the worktree's .codex/config.toml only when its main checkout
-# is trusted, so spawn warns once, and still launches, unless the Codex
-# configuration shows that trust. Trust resolves from the thread's launch
-# directory: a worker's leased worktree is covered only by its main checkout's
-# entry, never a parent directory's or a linked checkout's own, while a
-# secondmate's home is also covered by its own.
-test_spawn_codex_warns_unless_codex_trusts_the_project() {
-  local proj wt data state id out rc fb codex_home trust linked warning='could not confirm that'
-  t3_require_tomllib test_spawn_codex_warns_unless_codex_trusts_the_project || return 0
+# is trusted, so spawn refuses unless the Codex configuration shows that trust.
+# Trust resolves from the thread's launch directory. A leased worktree is
+# covered by its main checkout's entry, and a secondmate can be trusted by its
+# own path.
+test_spawn_codex_requires_project_trust() {
+  local proj wt data state id out rc fb codex_home trust linked
+  t3_require_tomllib test_spawn_codex_requires_project_trust || return 0
   for trust in absent project; do
     id=$(t3_uid "t3trust$trust")
     t3_task_id "$id"
@@ -1713,21 +1725,25 @@ test_spawn_codex_warns_unless_codex_trusts_the_project() {
     [ "$trust" = absent ] || printf '[projects."%s"]\ntrust_level = "trusted"\n' "$(cd -P "$proj" && pwd)" > "$codex_home/config.toml"
     write_spawn_brief "$data" "$id"
     touch "$state/.last-watcher-beat"
-    FM_T3_PROJ="$proj" t3_world_set 'w.projects[0].workspaceRoot = process.env.FM_T3_PROJ'
+    if [ "$trust" = project ]; then
+      FM_T3_PROJ="$proj" t3_world_set 'w.projects[0].workspaceRoot = process.env.FM_T3_PROJ'
+    fi
     fb=$(make_treehouse_fakebin "$CASE_DIR")
     out=$( HOME="$SPAWN_HOME" CODEX_HOME="$codex_home" PATH="$fb:$PATH" FM_T3_TREEHOUSE_LOG="$LOG" FM_T3_TREEHOUSE_WT="$wt" \
       FM_ROOT_OVERRIDE="$ROOT" FM_HOME="$CASE_DIR/home" FM_STATE_OVERRIDE="$state" FM_DATA_OVERRIDE="$data" FM_CONFIG_OVERRIDE="$CONFIG" \
       FM_PROJECTS_OVERRIDE="$CASE_DIR/unused-projects" FM_SPAWN_NO_GUARD=1 \
       "$ROOT/bin/fm-spawn.sh" "$id" "$proj" codex --scout --model gpt-5.6-sol --backend t3code 2>&1 ); rc=$?
-    expect_code 0 "$rc" "a codex t3code spawn with Codex trust '$trust' must still launch"$'\n'"$out"
-    [ "$(t3_dispatch_types)" = "t3_thread_launch t3_thread_send" ] || fail "trust '$trust': spawn must launch then send the brief, got '$(t3_dispatch_types)'"
     if [ "$trust" = project ]; then
-      case "$out" in *"$warning"*) fail "a project the Codex configuration trusts must not warn, got '$out'" ;; esac
+      expect_code 0 "$rc" "a trusted Codex project must still launch"$'\n'"$out"
+      assert_equals "t3_thread_launch t3_thread_send" "$(t3_dispatch_types)" "a trusted scout must launch and receive its brief"
     else
-      assert_equals 1 "$(printf '%s\n' "$out" | grep -c "$warning")" "trust '$trust' must warn exactly once"
-      assert_contains "$out" "$codex_home/config.toml trusts $proj" "the warning must name the configuration and project it checked"
-      assert_contains "$out" "FM_TASK_ID, FM_TASK_INBOX, GOTMPDIR, and the core.hooksPath push guard" "the warning must name what the thread runs without"
-      assert_contains "$out" "trust the project in the Codex configuration T3 uses" "the warning must name the fix"
+      expect_code 1 "$rc" "missing Codex trust must refuse spawn (T3 calls: $(t3_dispatch_types); Treehouse log line: $(t3_log_line_of 'r.tool === "treehouse"'))"$'\n'"$out"
+      assert_contains "$out" "error: could not confirm that $codex_home/config.toml trusts $proj" "the refusal must name the configuration and project it checked"
+      assert_contains "$out" "FM_TASK_ID, FM_TASK_INBOX, GOTMPDIR, and the core.hooksPath push guard" "the refusal must name what trust protects"
+      assert_contains "$out" "trust the project in the Codex configuration T3 uses" "the refusal must name the fix"
+      assert_equals "" "$(t3_dispatch_types)" "missing trust must refuse before any T3 mutation"
+      assert_equals 0 "$(t3_log_line_of 'r.tool === "treehouse"')" "missing trust must refuse before a Treehouse lease"
+      assert_absent "$state/$id.meta" "a refused spawn must not register a task"
     fi
   done
   linked="$CASE_DIR/linked-checkout"
@@ -1740,7 +1756,7 @@ test_spawn_codex_warns_unless_codex_trusts_the_project() {
   codex_trusts "$linked" "$linked" scout && fail "a linked checkout trusted only by its own path must not confirm a worker's trust"
   codex_trusts "$proj" "$linked" ship || fail "the main checkout's trust must confirm a worker spawned from its linked checkout"
   codex_trusts "$linked" "$linked" secondmate || fail "a secondmate home trusted by its own path must confirm its trust"
-  pass "fm-spawn.sh --backend t3code codex: warns once, and still launches, unless the Codex configuration trusts the launch directory's main checkout"
+  pass "fm-spawn.sh --backend t3code codex: refuses before T3 or Treehouse mutation without confirmed project trust"
 }
 
 # A seeded secondmate home on its own git branch, with the charter the launch
@@ -1764,7 +1780,8 @@ spawn_t3_secondmate() {
   local id=$1 home=$2 harness=$3 model=$4
   mkdir -p "$CASE_DIR/home/state" "$CASE_DIR/home/data"
   touch "$CASE_DIR/home/state/.last-watcher-beat"
-  HOME="$SPAWN_HOME" CLAUDE_CONFIG_DIR='' \
+  [ "$harness" != codex ] || t3_trust_codex_project "$home"
+  HOME="$SPAWN_HOME" CODEX_HOME="$T3_SPAWN_CODEX_HOME" CLAUDE_CONFIG_DIR='' \
     FM_ROOT_OVERRIDE="$ROOT" FM_HOME="$CASE_DIR/home" FM_STATE_OVERRIDE="$CASE_DIR/home/state" FM_DATA_OVERRIDE="$CASE_DIR/home/data" \
     FM_CONFIG_OVERRIDE="$CONFIG" FM_PROJECTS_OVERRIDE="$CASE_DIR/home/projects" FM_SPAWN_NO_GUARD=1 \
     "$ROOT/bin/fm-spawn.sh" "$id" "$home" "$harness" --model "$model" --backend t3code --secondmate 2>&1
@@ -1919,7 +1936,8 @@ t3_task_spawn() {
   local id=$1 harness=$2 fb
   shift 2
   fb=$(make_treehouse_fakebin "$CASE_DIR")
-  HOME="$SPAWN_HOME" CLAUDE_CONFIG_DIR='' PATH="$fb:$PATH" FM_T3_TREEHOUSE_LOG="$LOG" FM_T3_TREEHOUSE_WT="$WORKER_WT" \
+  [ "$harness" != codex ] || t3_trust_codex_project "$WORKER_PROJ"
+  HOME="$SPAWN_HOME" CODEX_HOME="$T3_SPAWN_CODEX_HOME" CLAUDE_CONFIG_DIR='' PATH="$fb:$PATH" FM_T3_TREEHOUSE_LOG="$LOG" FM_T3_TREEHOUSE_WT="$WORKER_WT" \
     FM_ROOT_OVERRIDE="$ROOT" FM_HOME="$CASE_DIR/home" FM_STATE_OVERRIDE="$CASE_DIR/state" FM_DATA_OVERRIDE="$CASE_DIR/data" FM_CONFIG_OVERRIDE="$CONFIG" \
     FM_PROJECTS_OVERRIDE="$CASE_DIR/unused-projects" FM_SPAWN_NO_GUARD=1 \
     "$ROOT/bin/fm-spawn.sh" "$id" "$WORKER_PROJ" "$harness" --backend t3code "$@" 2>&1
@@ -1983,6 +2001,7 @@ test_spawn_refuses_launch_settings_t3_cannot_honor() {  # <config-file> <content
 # changes nothing and the codex worker still launches.
 test_spawn_codex_accepts_bypass_approval_mode() {
   local id out rc mode
+  t3_require_tomllib test_spawn_codex_accepts_bypass_approval_mode || return 0
   id=$(t3_uid t3cfgzcodexbypass)
   t3_case spawn-codex-approval-bypass
   printf 'bypass\n' > "$CONFIG/codex-approval-mode"
@@ -2055,6 +2074,7 @@ test_uncertain_thread_launch_keeps_lease() {
 test_spawn_never_writes_inherited_git_config() {
   local harness model id out rc settings secret=fm-inherited-secret-7f3a
   for harness in claude codex; do
+    [ "$harness" != codex ] || t3_require_tomllib "${FUNCNAME[0]} (codex)" || continue
     case "$harness" in claude) model=claude-sonnet-5 ;; codex) model=gpt-5.6-sol ;; esac
     id=$(t3_uid "t3gitcfgz$harness")
     t3_case "spawn-git-config-$harness"
@@ -2119,6 +2139,7 @@ test_launch_gate_failure_returns_lease() {
 test_refused_launch_turn_archives_thread_and_returns_lease() {
   local harness model id out rc
   for harness in claude codex; do
+    [ "$harness" != codex ] || t3_require_tomllib "${FUNCNAME[0]} (codex)" || continue
     case "$harness" in claude) model=claude-sonnet-5 ;; codex) model=gpt-5.6-sol ;; esac
     id=$(t3_uid "t3turnz$harness")
     t3_case "spawn-launch-turn-refused-$harness"
@@ -2198,6 +2219,7 @@ test_clean_slot_refresh_failure_returns_lease() {
 test_aborted_t3_secondmate_spawn_removes_home_env() {
   local harness model id home out rc settings
   for harness in claude codex; do
+    [ "$harness" != codex ] || t3_require_tomllib "${FUNCNAME[0]} (codex)" || continue
     case "$harness" in claude) model=claude-sonnet-5 ;; codex) model=gpt-5.6-sol ;; esac
     id=$(t3_uid "t3smabortz$harness")
     t3_case "spawn-secondmate-abort-$harness"
@@ -2908,7 +2930,7 @@ test_codex_cleanup_without_journal_needs_no_python
 test_codex_worker_ignores_untracked_config_in_main_checkout
 test_provider_workers
 test_spawn_codex_scout_writes_toml_env_with_traceparent
-test_spawn_codex_warns_unless_codex_trusts_the_project
+test_spawn_codex_requires_project_trust
 test_spawn_secondmate_runs_thread_in_home_with_env
 test_spawn_codex_secondmate_writes_toml_env
 test_spawn_refuses_t3code_when_token_rejected
