@@ -1347,6 +1347,7 @@ test_control_relaunch_refused_before_any_dispatch() {
 
 test_spawn_codex_refuses_tracked_codex_config() {
   local proj wt data state id out rc fb
+  t3_require_tomllib test_spawn_codex_refuses_tracked_codex_config || return 0
   id=$(t3_uid t3codextrk1)
   t3_case spawn-codex-tracked
   proj="$CASE_DIR/spawn-project"; wt="$CASE_DIR/spawn-wt"; data="$CASE_DIR/data"; state="$CASE_DIR/state"
@@ -1359,7 +1360,8 @@ test_spawn_codex_refuses_tracked_codex_config() {
   touch "$state/.last-watcher-beat"
   FM_T3_PROJ="$proj" t3_world_set 'w.projects[0].workspaceRoot = process.env.FM_T3_PROJ'
   fb=$(make_treehouse_fakebin "$CASE_DIR")
-  out=$( HOME="$SPAWN_HOME" PATH="$fb:$PATH" FM_T3_TREEHOUSE_LOG="$LOG" FM_T3_TREEHOUSE_WT="$wt" \
+  t3_trust_codex_project "$proj"
+  out=$( HOME="$SPAWN_HOME" CODEX_HOME="$T3_SPAWN_CODEX_HOME" PATH="$fb:$PATH" FM_T3_TREEHOUSE_LOG="$LOG" FM_T3_TREEHOUSE_WT="$wt" \
     FM_ROOT_OVERRIDE="$ROOT" FM_HOME="$CASE_DIR/home" FM_STATE_OVERRIDE="$state" FM_DATA_OVERRIDE="$data" FM_CONFIG_OVERRIDE="$CONFIG" \
     FM_PROJECTS_OVERRIDE="$CASE_DIR/unused-projects" FM_SPAWN_NO_GUARD=1 \
     "$ROOT/bin/fm-spawn.sh" "$id" "$proj" codex --scout --model gpt-5.6-sol --backend t3code 2>&1 ); rc=$?
@@ -1807,6 +1809,30 @@ test_spawn_codex_secondmate_refuses_before_preparation() {
   assert_absent "$home/state" "a refused secondmate must not create its home state directory"
   assert_equals "$state_mtime" "$("$T3_PYTHON" -c 'import os, sys; print(os.stat(sys.argv[1]).st_mtime_ns)' "$state")" "a refused secondmate must not create locks or metadata in parent state"
   pass "fm-spawn.sh --secondmate: configured T3 Codex refuses without preparing either home"
+}
+
+test_spawn_remote_secondmate_refuses_unsupported_backend_before_writes() {
+  local id home state state_mtime out
+  id=$(t3_uid t3remote)
+  t3_case spawn-remote-secondmate-unsupported-backend
+  home="$CASE_DIR/remote-home"
+  state="$CASE_DIR/home/state"
+  mkdir -p "$home" "$state" "$CASE_DIR/home/data"
+  printf -- '- %s - remote fixture (host: host-remote; root: %s; home: %s; scope: remote work; projects: alpha; added 2026-12-25)\n' \
+    "$id" "$CASE_DIR/remote-root" "$home" > "$CASE_DIR/home/data/secondmates.md"
+  printf 'previous episode\n' > "$state/.guard-watcher-stale-banner"
+  touch -t 200001010000 "$state"
+  state_mtime=$("$T3_PYTHON" -c 'import os, sys; print(os.stat(sys.argv[1]).st_mtime_ns)' "$state") || fail "could not read parent state mtime"
+  out=$(env -u FM_BACKEND -u FM_SPAWN_NO_GUARD HOME="$SPAWN_HOME" \
+    FM_ROOT_OVERRIDE="$ROOT" FM_HOME="$CASE_DIR/home" FM_STATE_OVERRIDE="$state" FM_DATA_OVERRIDE="$CASE_DIR/home/data" \
+    FM_CONFIG_OVERRIDE="$CONFIG" FM_PROJECTS_OVERRIDE="$CASE_DIR/home/projects" \
+    "$ROOT/bin/fm-spawn.sh" "$id" codex --secondmate --backend t3code 2>&1)
+  expect_code 1 $? "an unsupported remote secondmate backend must refuse before remote work"$'\n'"$out"
+  assert_contains "$out" "error: a remote secondmate runs only on the herdr or rex backend, not 't3code'" "the refusal must name the unsupported backend"
+  assert_equals "" "$(t3_dispatch_types)" "the refusal must not mutate T3"
+  assert_equals 'previous episode' "$(cat "$state/.guard-watcher-stale-banner")" "the refusal must leave the watcher marker untouched"
+  assert_equals "$state_mtime" "$("$T3_PYTHON" -c 'import os, sys; print(os.stat(sys.argv[1]).st_mtime_ns)' "$state")" "the refusal must not create locks or metadata in parent state"
+  pass "fm-spawn.sh --backend t3code --secondmate: a remote route refuses before watcher bookkeeping or spawn locks"
 }
 
 # spawn_t3_secondmate <id> <home> <harness> <model> -> spawn output; status in $?
@@ -2966,6 +2992,7 @@ test_provider_workers
 test_spawn_codex_scout_writes_toml_env_with_traceparent
 test_spawn_codex_requires_project_trust
 test_spawn_codex_secondmate_refuses_before_preparation
+test_spawn_remote_secondmate_refuses_unsupported_backend_before_writes
 test_spawn_secondmate_runs_thread_in_home_with_env
 test_spawn_codex_secondmate_writes_toml_env
 test_spawn_refuses_t3code_when_token_rejected

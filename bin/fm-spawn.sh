@@ -1528,13 +1528,7 @@ spawn_remote_secondmate() {
   # existed names none, so it is herdr. bin/fm-remote-doctor.sh gates that host
   # on the selected backend, and the remote home's config/backend never
   # overrides the selection.
-  backend=${BACKEND_ARG:-}
-  if [ -z "$backend" ] && [ -f "$meta" ]; then
-    backend=$(fm_meta_get "$meta" remote_backend)
-  fi
-  case "${backend:--}" in
-  -) backend=herdr ;;
-  esac
+  backend=$(spawn_remote_route_backend "$id")
   if ! fm_backend_capable "$backend" remote-secondmate; then
     fm_lock_release "$registry_lock" || true
     fm_lock_release "$SPAWN_TASK_LOCK" || true
@@ -2471,8 +2465,29 @@ if [ "$KIND" = secondmate ] && [ "$(secondmate_registry_field "$DATA/secondmates
   REMOTE_SECONDMATE=1
 fi
 
-# Remote secondmates select their backend from the route. Local T3 Codex
-# launches must confirm trust before the watcher or any spawn lock can write.
+spawn_remote_route_backend() {  # <id>
+  local backend meta
+  backend=${BACKEND_ARG:-}
+  meta="$STATE/$1.meta"
+  if [ -z "$backend" ] && [ -f "$meta" ]; then
+    backend=$(fm_meta_get "$meta" remote_backend)
+  fi
+  case "${backend:--}" in
+  -) backend=herdr ;;
+  esac
+  printf '%s' "$backend"
+}
+
+# A remote secondmate selects its backend from the route rather than this
+# host's backend detection. Validate that route before the watcher or any
+# spawn lock can write; local T3 Codex launches must confirm trust there too.
+if [ "$RELAUNCH" -eq 0 ] && [ "$REMOTE_SECONDMATE" -eq 1 ]; then
+  remote_route_backend=$(spawn_remote_route_backend "$ID")
+  if ! fm_backend_capable "$remote_route_backend" remote-secondmate; then
+    echo "error: a remote secondmate runs only on the herdr or rex backend, not '$remote_route_backend'" >&2
+    exit 1
+  fi
+fi
 if [ "$RELAUNCH" -eq 0 ] && [ "$REMOTE_SECONDMATE" -eq 0 ]; then
   if [ "$BACKEND_SET" -eq 1 ]; then
     BACKEND=$BACKEND_ARG
