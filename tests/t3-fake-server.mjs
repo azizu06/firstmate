@@ -62,7 +62,7 @@ for (let i = 2; i < process.argv.length; i += 2) args[process.argv[i].slice(2)] 
 
 const ALL_TOOLS = [
   "t3_thread_launch", "t3_thread_send", "t3_thread_read", "t3_thread_wait", "t3_thread_interrupt",
-  "t3_thread_organize", "t3_thread_list", "t3_thread_configure", "t3_project_list", "t3_project_create",
+  "t3_thread_organize", "t3_thread_group", "t3_thread_list", "t3_thread_configure", "t3_project_list", "t3_project_create",
   "t3_pending_request",
   "orchestrator_capabilities", "t3_environment_read",
 ];
@@ -88,11 +88,11 @@ const FAKE_PROVIDERS = [
   },
   {
     providerInstanceId: "acpRegistry_devin", driverKind: "acpRegistry", constraints: [],
-    models: [{ id: "swe-2-1-medium", options: [
+    models: ["swe-2-1-medium", "gpt-6.2-sol"].map((id) => ({ id, options: [
       { id: "mode", values: ["accept-edits", "smart", "ask", "plan", "bypass"] },
       { id: "thought_level", values: ["low", "medium", "high", "xhigh", "max"] },
       { id: "speed", values: ["standard", "ultrafast"] },
-    ] }],
+    ] })),
   },
 ];
 
@@ -198,7 +198,7 @@ function listItem(x) {
 }
 
 // Returns [result, changed].
-async function callTool(w, name, a) {
+async function callTool(w, name, a, auth) {
   const fail = (w.failTools ?? {})[name];
   if (fail) return [err(fail.code, fail.message), false];
   const threads = (w.threads = w.threads ?? {});
@@ -232,6 +232,7 @@ async function callTool(w, name, a) {
         runtimeMode: w.bindRuntimeMode ?? a.runtimeMode, interactionMode: a.interactionMode,
         branch: ws.branch ?? null, worktreePath: w.bindWorktree ?? (ws.type === "existing_worktree" ? ws.worktreePath : null),
         parentThreadId: null, relationshipToParent: null, pendingRequestCount: 0, archived: false, items: [], runs: [],
+        group: w.launchGroup ?? null,
       };
       threads[id] = n;
       if (a.message) startRun(n, a.message);
@@ -241,7 +242,7 @@ async function callTool(w, name, a) {
       if (!t) return [notFound(a.threadId), false];
       if (t.archived) return [err("thread_not_sendable", `Thread ${a.threadId} is archived and cannot receive messages.`), false];
       w.requestIds = w.requestIds ?? {};
-      const key = `${a.threadId}|${a.clientRequestId}`;
+      const key = `${auth}|${a.threadId}|${a.clientRequestId}`;
       if (a.clientRequestId && w.requestIds[key]) return [ok(w.requestIds[key]), false];
       let delivery = "steered";
       if (t.activeRunId) t.items.push({ type: "user_message", status: "completed", text: a.message });
@@ -250,6 +251,9 @@ async function callTool(w, name, a) {
         delivery = "started";
       }
       const out = { threadId: t.threadId, messageId: `msg:${randomUUID()}`, runId: t.activeRunId, status: "running", delivery };
+      Object.assign(t.items.at(-1), {
+        creationSource: "mcp", sourceThreadId: t.threadId, messageId: out.messageId, runId: out.runId,
+      });
       if (a.clientRequestId) w.requestIds[key] = out;
       return [ok(out), true];
     }
@@ -275,8 +279,14 @@ async function callTool(w, name, a) {
     }
     case "t3_thread_configure": {
       if (!t) return [notFound(a.threadId), false];
+      if (a.modelSelection) {
+        t.modelSelection = a.modelSelection;
+        t.providerInstanceId = a.modelSelection.instanceId;
+        t.model = a.modelSelection.model;
+        if (w.configureRuntimeMode) t.runtimeMode = w.configureRuntimeMode;
+      }
       const modelSelection = t.modelSelection ?? { instanceId: t.providerInstanceId, model: t.model };
-      return [ok({ threadId: t.threadId, modelSelection, runtimeMode: t.runtimeMode, interactionMode: t.interactionMode ?? "default" }), false];
+      return [ok({ threadId: t.threadId, modelSelection, runtimeMode: t.runtimeMode, interactionMode: t.interactionMode ?? "default" }), Boolean(a.modelSelection)];
     }
     case "t3_thread_wait":
       return [await waitRun(a), false];
@@ -294,6 +304,13 @@ async function callTool(w, name, a) {
       run.stopRequested = "interrupt";
       if (w.queueAfterInterrupt) run.queueAfterInterrupt = w.queueAfterInterrupt;
       return [ok({ threadId: t.threadId, runId: run.runId, status: "interrupt_requested" }), true];
+    }
+    case "t3_thread_group": {
+      if (!t) return [notFound(a.threadId), false];
+      if (a.action !== "group" || !a.group?.id || !a.group.name) return [err("invalid_request", "expected group metadata"), false];
+      if (t.group && t.group.id !== a.group.id) return [err("invalid_request", "already in another group"), false];
+      t.group = a.group;
+      return [ok({ sequence: 1 }), true];
     }
     case "t3_thread_organize": {
       if (!t) return [notFound(a.threadId), false];
@@ -366,6 +383,7 @@ async function mcp(req, res) {
     return res.end();
   }
   let result;
+  let replyDelay = 0;
   if (msg.method === "initialize") {
     result = { protocolVersion: msg.params.protocolVersion, serverInfo: { name: "t3", version: w.serverVersion ?? "0.0.46-nightly.fake" }, capabilities: { tools: {} } };
   } else if (msg.method === "notifications/initialized") {
@@ -373,15 +391,20 @@ async function mcp(req, res) {
     res.writeHead(202);
     return res.end();
   } else if (msg.method === "tools/list") {
-    result = { tools: (w.tools ?? ALL_TOOLS).map((name) => ({ name, inputSchema: { type: "object" } })) };
+    const recoveryFields = { t3_thread_interrupt: { runId: { type: "string" } },
+      t3_thread_launch: { clientRequestId: { type: "string" } } };
+    result = { tools: (w.tools ?? ALL_TOOLS).filter((name) => !w.omitTools?.includes(name)).map((name) => ({
+      name, inputSchema: { type: "object", properties: recoveryFields[name] ?? {} },
+    })) };
   } else if (msg.method === "tools/call") {
     let changed = settle(w);
     let mutated;
-    [result, mutated] = await callTool(w, msg.params.name, msg.params.arguments ?? {});
+    [result, mutated] = await callTool(w, msg.params.name, msg.params.arguments ?? {}, auth);
     changed = changed || mutated;
     // A wait re-reads the world while it blocks; never write back the stale copy.
     if (changed && msg.params.name !== "t3_thread_wait") saveWorld(w);
-    if ((w.dropReplyTools ?? {})[msg.params.name] > 0) {
+    if (mutated) replyDelay = w.delayReplyTools?.[msg.params.name] ?? 0;
+    if ((w.dropReplyTools ?? {})[msg.params.name] > 0 && (msg.params.name !== "t3_thread_configure" || mutated)) {
       const fresh = loadWorld();
       fresh.dropReplyTools[msg.params.name]--;
       saveWorld(fresh);
@@ -408,7 +431,9 @@ async function mcp(req, res) {
   } else {
     return json(res, 200, { jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "method not found" } });
   }
+  if (replyDelay) entry.replyDelayed = true;
   log(w, entry);
+  if (replyDelay) await sleep(replyDelay);
   const reply = { jsonrpc: "2.0", id: msg.id, result };
   const headers = { "mcp-session-id": "sess-fake" };
   if (w.sse) {

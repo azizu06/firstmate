@@ -2104,6 +2104,22 @@ wedge_dead_record() {  # <window> <since-file> <triage-label> <idle-age> <pane-h
     return 0
   fi
   reason="stale: $win (idle ${age}s, agent $agent_state - $detail, so this is not a wedge; reported once and not re-escalated while it stays that way - reconcile this record, and check for unlanded work before any cleanup)"
+  if [ "$(window_backend "$win")" = t3code ] && [ -n "$task" ] &&
+      [ -f "$CONFIG/t3-recovery/$task.json" ]; then
+    local recovery_result recovery_outcome
+    recovery_result=$(fm_run_timed 15 env FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_CONFIG_OVERRIDE="$CONFIG" \
+      FM_CONTROL_EXIT_WAIT=5 "$FM_ROOT/bin/fm-control.sh" "$task" recover 2>/dev/null) || true
+    recovery_outcome=$(printf '%s' "$recovery_result" | jq -r '.outcome // empty' 2>/dev/null) || recovery_outcome=
+    case "$recovery_outcome" in
+      continued|replaced)
+        triage_log "T3 recovery $recovery_outcome for $task"
+        return 0
+        ;;
+      *)
+        reason="BLOCKED: T3 recovery for $task requires inspection. Run bin/fm-control.sh $task inspect and reconcile the exact run and lease before retrying."
+        ;;
+    esac
+  fi
   # Append before the marker, for the reason stale_wait_record gives: a marker
   # written ahead of a failed append outlives it, and the next sighting would then
   # absorb the retry - the one way this bound could swallow the report outright

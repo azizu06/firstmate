@@ -2773,6 +2773,15 @@ Every check passed:
 The [December lab run](#t3-013-tool-names) and [live transport guard](#live-transport-guard) cover the [current capability gate](../t3code-backend.md#capability-gate).
 Earlier runs below record the tools available to the adapter at the time.
 
+### T3 task recovery
+
+On 2026-12-25, T3 0.1.17 exposed `t3_thread_interrupt.runId` and `t3_thread_launch.clientRequestId` in the tool schemas on a disposable loopback server.
+The isolated transport guard and an idle Codex task verified read-only inspect and explicit exit on a real Treehouse lease.
+With the scratch home and credential selected, the commands were `bash tests/fm-backend-t3code-live-e2e.test.sh`, `bash bin/fm-control.sh nonce inspect`, and `bash bin/fm-control.sh nonce exit`.
+The guard reported `telemetry=off`, inspect returned `outcome=observed`, and exit returned `outcome=stopped`.
+The recorded thread read back archived with no active run, and the dirty nonce file and original lease survived.
+The fake-server suite covers replacement, configure and send reconciliation, and a controller crash during launch.
+
 ### Orchestrator V2 transport
 
 The `/mcp` transport was verified live on 2026-10-08 against `t3 v0.0.46-nightly.20261008.2833` (npm launcher plus native `@t3code/t3-darwin-arm64`), run as a loopback lab server with `T3CODE_TELEMETRY_ENABLED=false`, with Claude Code 2.1.295, codex-cli 0.160.1, node 26.8.2, and treehouse 2.3.0 on macOS arm64.

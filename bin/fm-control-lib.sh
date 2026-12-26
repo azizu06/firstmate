@@ -52,12 +52,14 @@ fm_control_verbs() {
 interrupt
 exit
 relaunch
+inspect
+recover
 EOF
 }
 
 fm_control_verb_allowed() {  # <verb>
   case "${1-}" in
-    interrupt|exit|relaunch) return 0 ;;
+    interrupt|exit|relaunch|inspect|recover) return 0 ;;
   esac
   return 1
 }
@@ -437,24 +439,12 @@ fm_control_backend_state_verified() {  # <backend>
   fm_control_backend_capable "${1-}" state-verified
 }
 
-# Whether <backend> can stop an agent for `exit` (its exit answer). T3 Code
-# cannot: it has no composer for the harness exit command, and its
-# Orchestrator V2 `/mcp` tools offer no session stop, only a turn interrupt
-# that leaves the thread idle and alive, so no stop could be proven and `exit`
-# refuses before anything is sent (docs/t3code-backend.md "Active limits").
+# Capability of the terminal exit path. T3 uses its separate native transaction.
 fm_control_backend_exit_supported() {  # <backend>
   fm_control_backend_capable "${1-}" exit
 }
 
-# Whether <backend> can launch a REPLACEMENT agent into an existing task's
-# endpoint (its relaunch answer). A T3 thread keeps its conversation: a new
-# turn continues the same agent with its transcript, and a provider or model
-# change through t3_thread_configure is a context handoff on the same thread
-# (T3 main; older nightlies refused a driver change outright), never the fresh
-# agent a relaunch promises. So t3code has no replacement to launch and a relaunch
-# is refused before anything is stopped (docs/t3code-backend.md "Active
-# limits"). zellij, orca, cmux, and paseo never reach this answer: they fail
-# fm_control_backend_state_verified first.
+# Capability of the terminal replacement path.
 fm_control_backend_relaunch_supported() {  # <backend>
   fm_control_backend_capable "${1-}" relaunch
 }

@@ -238,6 +238,80 @@ test_launch_binds_workspace() {
   pass "fm-t3-mcp launch: idle full-access thread on the existing worktree or the project root, with the given model selection"
 }
 
+test_launch_joins_supervisor_group() {
+  local thread
+  fresh_case launch-group '{"threads":{"primary":{"threadId":"primary","group":{"id":"af2df51c-bf12-45f9-b030-985031cb00fb","name":"Tooling","icon":{"kind":"lucide","name":"wrench","color":"blue"}}}}}'
+  mcp launch --project worker-project --title fm-worker --model-selection "$SEL" --worktree "$WT" --supervisor-thread primary
+  expect_code 0 "$RC" "worker launch succeeds: $ERR"
+  thread=$(field "$OUT" threadId)
+  mcp read --thread "$thread"
+  assert_equals af2df51c-bf12-45f9-b030-985031cb00fb "$(field "$OUT" thread.group.id)" "new worker joins the supervisor group"
+  assert_equals Tooling "$(field "$OUT" thread.group.name)" "reuse the supervisor group name"
+  assert_equals '{"kind":"lucide","name":"wrench","color":"blue"}' "$(field "$OUT" thread.group.icon)" "reuse the supervisor group icon"
+  assert_equals "$thread" "$(field "$(t3_fake_calls t3_thread_group)" threadId)" "the only grouping mutation targets the new worker"
+  pass "fm-t3-mcp launch: only the new worker joins its supervisor's existing group"
+}
+
+test_launch_group_is_optional_and_preserves_membership() {
+  local mode thread expected
+  for mode in unavailable pregrouped rejected lost-reply; do
+    fresh_case "launch-group-$mode" '{"threads":{"primary":{"threadId":"primary","group":{"id":"af2df51c-bf12-45f9-b030-985031cb00fb","name":"Tooling"}}}}'
+    expected=""
+    case "$mode" in
+      unavailable)
+        t3_fake_set 'w.omitTools = ["t3_thread_group"]'
+        ;;
+      pregrouped)
+        expected=789f62ff-843d-4bfb-8820-b4d17662d0ed
+        t3_fake_set 'w.launchGroup = {id:"789f62ff-843d-4bfb-8820-b4d17662d0ed", name:"Other work"}'
+        ;;
+      rejected)
+        t3_fake_set 'w.failTools = { t3_thread_group: {code:"unavailable", message:"group write unavailable"} }'
+        ;;
+      lost-reply)
+        expected=af2df51c-bf12-45f9-b030-985031cb00fb
+        t3_fake_set 'w.dropReplyTools = { t3_thread_group: 1 }'
+        ;;
+    esac
+    mcp launch --project worker-project --title fm-worker --model-selection "$SEL" --supervisor-thread primary
+    expect_code 0 "$RC" "grouping $mode must leave the launch successful: $ERR"
+    thread=$(field "$OUT" threadId)
+    case "$mode" in
+      pregrouped|unavailable) assert_equals "" "$(t3_fake_calls t3_thread_group)" "$mode must emit no group mutation" ;;
+      *) assert_contains "$ERR" "could not confirm a T3 group" "$mode must report unconfirmed grouping"
+         assert_equals "$thread" "$(field "$(t3_fake_calls t3_thread_group)" threadId)" "$mode must attempt exactly one write on the new worker"
+         ;;
+    esac
+    mcp read --thread "$thread"
+    assert_equals "$expected" "$(field "$OUT" thread.group.id)" "$mode leaves expected membership"
+  done
+  pass "fm-t3-mcp launch: grouping is optional, preserves existing membership, and never replays an unconfirmed write"
+}
+
+test_launch_creates_one_fleet_group_for_an_ungrouped_owner() {
+  local first second group
+  fresh_case launch-fleet '{"threads":{"primary":{"threadId":"primary","title":"Operations"},"other":{"threadId":"other","title":"Operations"}}}'
+  mcp launch --project worker-project --title fm-first --model-selection "$SEL" --supervisor-thread primary
+  expect_code 0 "$RC" "$ERR"
+  first=$(field "$OUT" threadId)
+  mcp launch --project second-project --title fm-second --model-selection "$SEL" --supervisor-thread primary
+  expect_code 0 "$RC" "$ERR"
+  second=$(field "$OUT" threadId)
+  mcp read --thread "$first"
+  group=$(field "$OUT" thread.group.id)
+  [ -n "$group" ] || fail "an ungrouped supervisor must get a fleet group for its crew"
+  assert_equals "Operations crew" "$(field "$OUT" thread.group.name)" "fleet group comes from the owner"
+  mcp read --thread "$second"
+  assert_equals "$group" "$(field "$OUT" thread.group.id)" "workers in different projects share the owner's fleet group"
+  mcp launch --project worker-project --title fm-other --model-selection "$SEL" --supervisor-thread other
+  expect_code 0 "$RC" "$ERR"
+  mcp read --thread "$(field "$OUT" threadId)"
+  [ "$(field "$OUT" thread.group.id)" != "$group" ] || fail "same-titled supervisors must get distinct fleet groups"
+  mcp read --thread primary
+  assert_equals "" "$(field "$OUT" thread.group.id)" "the primary must never be moved"
+  pass "fm-t3-mcp launch: an ungrouped supervisor's workers share one fleet group across projects"
+}
+
 test_launch_refusals() {
   local project
   fresh_case launch-refusals
@@ -531,8 +605,8 @@ test_resolve_selection_uses_t3_catalog() {
   FM_T3_ID="$project" t3_fake_set 'w.projects.find((p) => p.id === process.env.FM_T3_ID).defaultModelSelection = { instanceId: "codex", model: "gpt-5.6-sol", options: [{ id: "reasoningEffort", value: "low" }, { id: "serviceTier", value: "priority" }] }'
   mcp resolve-selection --harness codex --instance codex --model default --effort high --project "$project"
   expect_code 0 "$RC" "resolve-selection: $ERR"
-  assert_equals '{"instanceId":"codex","model":"gpt-5.6-sol","options":[{"id":"reasoningEffort","value":"high"},{"id":"serviceTier","value":"priority"}]}' \
-    "$(field "$OUT" selection)" "an effort override replaces only the reasoning option and keeps the service tier"
+  assert_equals '{"instanceId":"codex","model":"gpt-5.6-sol","options":[{"id":"reasoningEffort","value":"high"},{"id":"serviceTier","value":"default"}]}' \
+    "$(field "$OUT" selection)" "the resolved Codex selection must keep the requested effort and override the priority tier"
   mcp resolve-selection --harness claude --instance codex --model gpt-5.6-sol --effort high --project "$project"
   expect_code 4 "$RC" "a claude harness mapped to a codex instance is refused"
   assert_equals driver_mismatch "$(field "$OUT" error.code)" "the refusal names the driver mismatch"
@@ -601,6 +675,34 @@ w.projects.find((p) => p.id === process.env.FM_T3_ID).defaultModelSelection.opti
   expect_code 4 "$RC" "a descriptor with neither values nor options never passes a value"
   assert_contains "$ERR" "option 'bare' value 'anything' is not one of" "the refusal names the empty catalog"
   pass "fm-t3-mcp resolve-selection: the {id, values} catalog shape is read for selects and booleans; a bare descriptor still refuses"
+}
+
+test_launch_sets_standard_model_speed() {
+  local project scenario selection expected call
+  fresh_case launch-standard-speed
+  mcp project-ensure --root "$TMP_ROOT/proj"
+  project=$(field "$OUT" projectId)
+  for scenario in codex devin swe; do
+    case "$scenario" in
+      codex)
+        selection='{"instanceId":"codex","model":"gpt-5.6-sol"}'
+        expected='[{"id":"serviceTier","value":"default"}]'
+        ;;
+      devin)
+        selection='{"instanceId":"acpRegistry_devin","model":"gpt-6.2-sol","options":[{"id":"thought_level","value":"high"},{"id":"speed","value":"ultrafast"}]}'
+        expected='[{"id":"thought_level","value":"high"},{"id":"speed","value":"standard"}]'
+        ;;
+      swe)
+        selection='{"instanceId":"acpRegistry_devin","model":"swe-2-1-medium","options":[{"id":"speed","value":"ultrafast"}]}'
+        expected='[{"id":"speed","value":"ultrafast"}]'
+        ;;
+    esac
+    mcp launch --project "$project" --title "fm-$scenario" --model-selection "$selection" --worktree "$WT"
+    expect_code 0 "$RC" "the $scenario launch must succeed: $ERR"
+    call=$(t3_fake_calls t3_thread_launch | tail -1)
+    assert_equals "$expected" "$(field "$call" modelSelection.options)" "the $scenario launch must send the required speed and preserve other options"
+  done
+  pass "fm-t3-mcp launch: Codex and Devin GPT use standard speed"
 }
 
 test_launch_reads_back_full_configuration() {
@@ -856,6 +958,13 @@ test_capture_clamps_lines_and_closes_session() {
 }
 
 t3_fake_start "$TMP_ROOT/server"
+if [ -n "${FM_TEST_ONLY:-}" ]; then
+  "$FM_TEST_ONLY"
+  exit
+fi
+test_launch_joins_supervisor_group
+test_launch_group_is_optional_and_preserves_membership
+test_launch_creates_one_fleet_group_for_an_ungrouped_owner
 test_login_writes_private_credential_and_never_prints_token
 test_login_origin_defaults
 test_login_refuses_other_ceilings
@@ -877,6 +986,7 @@ test_send_lost_reply_is_unconfirmed_and_retry_is_one_delivery
 test_thread_for_root_pages_and_forks
 test_resolve_selection_uses_t3_catalog
 test_resolve_selection_reads_values_catalog_shape
+test_launch_sets_standard_model_speed
 test_launch_reads_back_full_configuration
 test_requests_and_respond
 test_watch_is_event_driven_and_bounded

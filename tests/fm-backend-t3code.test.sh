@@ -127,7 +127,19 @@ make_treehouse_fakebin() {  # <dir> -> echoes fakebin dir
 set -u
 printf '{"tool":"treehouse","args":"%s","cwd":"%s"}\n' "$*" "$PWD" >> "${FM_T3_TREEHOUSE_LOG:?}"
 case "${1:-}" in
+  status) printf '%s\n' "${FM_T3_TREEHOUSE_STATUS:-[]}" ;;
   get)
+    if [ -n "${FM_T3_TREEHOUSE_RELEASE:-}" ]; then
+      deadline=$((SECONDS + 30))
+      until [ -f "$FM_T3_TREEHOUSE_RELEASE" ]; do
+        [ "$SECONDS" -lt "$deadline" ] || exit 1
+        sleep 0.05
+      done
+    fi
+    if [ -n "${FM_T3_TREEHOUSE_REQUIRE_META:-}" ] && [ ! -f "$FM_T3_TREEHOUSE_REQUIRE_META" ]; then
+      echo "the second lease was requested before the first task was published" >&2
+      exit 1
+    fi
     # FM_T3_TREEHOUSE_GET_WORLD changes the fake T3 world while the slot is
     # leased, the moment a real T3 could restart.
     if [ -n "${FM_T3_TREEHOUSE_GET_WORLD:-}" ]; then
@@ -419,8 +431,8 @@ test_model_selection_table() {
   [ "$out" = '{"instanceId":"claudeAgent","model":"claude-fable-5-1","options":[{"id":"effort","value":"high"}]}' ] \
     || fail "claude effort should ride options id effort, got '$out'"
   out=$(t3_run 'fm_backend_t3code_model_selection codex gpt-5.6-sol xhigh proj-1')
-  [ "$out" = '{"instanceId":"codex","model":"gpt-5.6-sol","options":[{"id":"reasoningEffort","value":"xhigh"}]}' ] \
-    || fail "codex effort should ride options id reasoningEffort, got '$out'"
+  [ "$out" = '{"instanceId":"codex","model":"gpt-5.6-sol","options":[{"id":"reasoningEffort","value":"xhigh"},{"id":"serviceTier","value":"default"}]}' ] \
+    || fail "codex must send reasoningEffort and the standard tier, got '$out'"
   out=$(t3_run 'fm_backend_t3code_model_selection claude claude-sonnet-5 default proj-1')
   [ "$out" = '{"instanceId":"claudeAgent","model":"claude-sonnet-5"}' ] || fail "effort default must omit options, got '$out'"
   out=$(t3_run 'fm_backend_t3code_model_selection claude default max proj-1')
@@ -436,8 +448,12 @@ test_model_selection_table() {
   t3_world_set 'w.projects[0].defaultModelSelection = { instanceId: "codex", model: "gpt-5.6-sol", options: [{ id: "reasoningEffort", value: "low" }, { id: "serviceTier", value: "priority" }] }'
   printf 'codex=codex\n' > "$CONFIG/t3code-instances"
   out=$(t3_run 'fm_backend_t3code_model_selection codex default high proj-1')
-  [ "$out" = '{"instanceId":"codex","model":"gpt-5.6-sol","options":[{"id":"reasoningEffort","value":"high"},{"id":"serviceTier","value":"priority"}]}' ] \
-    || fail "an effort override must keep the project's other default options, got '$out'"
+  [ "$out" = '{"instanceId":"codex","model":"gpt-5.6-sol","options":[{"id":"reasoningEffort","value":"high"},{"id":"serviceTier","value":"default"}]}' ] \
+    || fail "the Codex project default must use the standard tier, got '$out'"
+  t3_world_set 'w.projects[0].defaultModelSelection = { instanceId: "acpRegistry_devin", model: "gpt-6.2-sol", options: [{ id: "speed", value: "ultrafast" }] }'
+  out=$(t3_run 'fm_backend_t3code_model_selection devin default default proj-1')
+  assert_equals '{"instanceId":"acpRegistry_devin","model":"gpt-6.2-sol","options":[{"id":"speed","value":"standard"}]}' \
+    "$out" "the Devin GPT project default must use standard speed"
   printf 'claude=codex\n' > "$CONFIG/t3code-instances"
   out=$(t3_run 'fm_backend_t3code_model_selection claude gpt-5.6-sol high proj-1' 2>&1) && fail "a claude harness mapped onto a codex instance must be refused"
   assert_contains "$out" "runs the codex driver, not claudeAgent" "the refusal names the driver T3's catalog reports"
@@ -1309,8 +1325,7 @@ test_control_exit_refused_before_any_call() {
   make_t3_control_task control-exit "$id" "$thread" running
   out=$(run_t3_control "$id" exit); rc=$?
   expect_code 1 "$rc" "exit on a t3code task must refuse"$'\n'"$out"
-  assert_contains "$out" "no session stop" "the refusal must name the missing session stop"
-  assert_contains "$out" "'interrupt' ends the running turn" "the refusal must name the verb that works"
+  assert_contains "$out" "lease_unverified" "the refusal must name the unverified lease"
   [ -z "$(t3_dispatch_types)" ] || fail "a refused exit must send nothing to T3, not even an interrupt, got '$(t3_dispatch_types)'"
   assert_present "$CTRL_STATE/$id.meta" "a refused exit preserves the task record"
   [ "$(t3_run 'fm_backend_busy_state t3code "$1"' "$thread")" = busy ] || fail "the running turn must be untouched"
@@ -1320,7 +1335,7 @@ test_control_exit_refused_before_any_call() {
   assert_contains "$out" "cancel=confirmed" "T3's own confirmation of the run's end must reach the interrupt verdict"
   [ "$(t3_run 'fm_backend_busy_state t3code "$1"' "$thread"):$(t3_run 'fm_backend_agent_state t3code "$1"' "$thread")" = idle:alive ] \
     || fail "an interrupted thread is idle and alive"
-  pass "fm-control.sh backend=t3code: exit refuses before any call (V2 has no session stop); interrupt ends the turn natively"
+  pass "fm-control.sh backend=t3code: exit refuses an unverified lease; interrupt ends the turn natively"
 }
 
 test_control_relaunch_refused_before_any_dispatch() {
@@ -1329,7 +1344,7 @@ test_control_relaunch_refused_before_any_dispatch() {
   make_t3_control_task control-relaunch "$id" "$thread" running
   out=$(run_t3_control "$id" relaunch --note "why"); rc=$?
   expect_code 1 "$rc" "relaunch on a t3code task must refuse"$'\n'"$out"
-  assert_contains "$out" "keeps its conversation" "the refusal must name why no fresh agent can replace it"
+  assert_contains "$out" "lease_unverified" "the refusal must name why no fresh agent can replace it"
   [ -z "$(t3_dispatch_types)" ] || fail "a refused relaunch must send nothing to T3, got '$(t3_dispatch_types)'"
   assert_present "$CTRL_STATE/$id.meta" "a refused relaunch preserves the task record"
   assert_absent "$CTRL_STATE/$id.control-relaunch" "a refused relaunch opens no transaction journal"
@@ -1343,6 +1358,424 @@ test_control_relaunch_refused_before_any_dispatch() {
   assert_contains "$out" "cannot launch a replacement agent" "the launch owner's refusal must name the missing replacement"
   [ -z "$(t3_dispatch_types)" ] || fail "the launch owner's refusal must send nothing to T3, got '$(t3_dispatch_types)'"
   pass "fm-control.sh relaunch backend=t3code: refused before anything is stopped, by the control plane and by the launch owner"
+}
+
+recovery_fixture() {
+  local id=$1 status=$2
+  RECOVER_THREAD=mcp:9337908d-fcac-4811-9300-56f38a029809
+  make_t3_control_task "$id" "$id" "$RECOVER_THREAD" "$status"
+  RECOVER_BINS=$(make_treehouse_fakebin "$CASE_DIR")
+  FM_FIXTURE_PROJECT="$CTRL_PROJ" FM_FIXTURE_WORKTREE="$CTRL_WT" FM_FIXTURE_BRANCH="fm/$id" FM_FIXTURE_THREAD="$RECOVER_THREAD" \
+    t3_world_set '
+      w.projects[0].workspaceRoot = process.env.FM_FIXTURE_PROJECT;
+      Object.assign(w.threads[process.env.FM_FIXTURE_THREAD], {
+        worktreePath: process.env.FM_FIXTURE_WORKTREE, branch: process.env.FM_FIXTURE_BRANCH,
+        interactionMode: "default", model: "claude-sonnet-5",
+      });
+    '
+}
+
+recover_control() {
+  local id=$1
+  PATH="$RECOVER_BINS:$PATH" FM_T3_TREEHOUSE_LOG="$CASE_DIR/treehouse.log" \
+    FM_T3_TREEHOUSE_STATUS=$(jq -nc --arg id "$id" --arg wt "$(cd "$CTRL_WT" && pwd -P)"       '[{path:$wt,status:"leased",lease_holder:$id,lease_id:"fixture-slot"}]') \
+    run_t3_control "$@"
+}
+
+recover_policy() {
+  local id=$1 action=$2
+  mkdir -p "$CONFIG/t3-recovery"
+  jq -nc --arg action "$action" --argjson expiry "$(( $(date +%s) * 1000 + 60000 ))" '
+    {action:$action, run:"run-1", replaySafe:true, goalClear:true, continuationUnavailable:true, quota:"included", eligible:true, expiresAt:$expiry,
+     selection:{instanceId:"claudeAgent",model:"claude-sonnet-5-5"}, checkpoint:"Finish the local fixture."}
+  ' > "$CONFIG/t3-recovery/$id.json"
+}
+
+test_t3_recover_uses_standard_speed() {
+  local harness=$1 id action out rc options expected tool current target speed_option effort
+  case "$harness" in
+    codex)
+      current='{"instanceId":"codex","model":"gpt-5.6-sol","options":[{"id":"reasoningEffort","value":"low"}]}'
+      target='{"instanceId":"codex","model":"gpt-6-luna","options":[{"id":"serviceTier","value":"priority"}]}'
+      speed_option='{"id":"serviceTier","value":"default"}'
+      effort='{"id":"reasoningEffort","value":"low"}'
+      ;;
+    devin)
+      current='{"instanceId":"acpRegistry_devin","model":"gpt-6.2-sol","options":[{"id":"thought_level","value":"low"}]}'
+      target='{"instanceId":"acpRegistry_devin","model":"gpt-6.2-sol","options":[{"id":"thought_level","value":"high"},{"id":"speed","value":"ultrafast"}]}'
+      speed_option='{"id":"speed","value":"standard"}'
+      effort='{"id":"thought_level","value":"low"}'
+      ;;
+  esac
+  for action in continue switch replace; do
+    id=$(t3_uid "t3speed$harness$action")
+    recovery_fixture "$id" failed
+    sed "s/^harness=claude$/harness=$harness/" "$CTRL_STATE/$id.meta" > "$CASE_DIR/fixture.meta"
+    mv "$CASE_DIR/fixture.meta" "$CTRL_STATE/$id.meta"
+    FM_FIXTURE_THREAD="$RECOVER_THREAD" FM_FIXTURE_SELECTION="$current" t3_world_set '
+      const modelSelection = JSON.parse(process.env.FM_FIXTURE_SELECTION);
+      Object.assign(w.threads[process.env.FM_FIXTURE_THREAD], {
+        providerInstanceId: modelSelection.instanceId, model: modelSelection.model, modelSelection,
+      });
+    '
+    mkdir -p "$CONFIG/t3-recovery"
+    touch "$CONFIG/t3-recovery-switch" "$CONFIG/t3-recovery-replace"
+    jq -nc --arg action "$action" --argjson selection "$target" --argjson expiry "$(( $(date +%s) * 1000 + 60000 ))" '
+      {action:$action, run:"run-1", replaySafe:true, goalClear:true, continuationUnavailable:true, quota:"included", eligible:true, expiresAt:$expiry,
+       selection:$selection, checkpoint:"Finish the local fixture."}
+    ' > "$CONFIG/t3-recovery/$id.json"
+    out=$(recover_control "$id" recover); rc=$?
+    expect_code 0 "$rc" "recovery must accept the legacy $harness selection for $action"$'\n'"$out"
+    tool=t3_thread_configure
+    expected=continued
+    if [ "$action" = replace ]; then
+      tool=t3_thread_launch
+      expected=replaced
+    fi
+    assert_equals "$expected" "$(jq -r .outcome <<< "$out")" "recovery must complete $action on the verified selection"
+    options=$(t3_fake_calls "$tool" | jq -cs 'map(select(.modelSelection)) | .[0].modelSelection.options')
+    assert_contains "$options" "$speed_option" "$action must send the standard tier"
+    assert_not_contains "$options" '"priority"' "$action must replace the priority tier"
+    assert_not_contains "$options" '"ultrafast"' "$action must replace ultrafast speed"
+    case "$action" in
+      continue|replace)
+        assert_contains "$options" "$effort" "$action must carry forward the recorded effort"
+        ;;
+    esac
+  done
+  pass "T3 recovery: legacy $harness tasks continue, switch or relaunch with explicit standard speed"
+}
+
+test_t3_recover_uses_standard_codex_tier() {
+  test_t3_recover_uses_standard_speed codex
+}
+
+test_t3_recover_uses_standard_devin_speed() {
+  test_t3_recover_uses_standard_speed devin
+}
+
+test_t3_recover_preserves_dirty_lease() {
+  local id out rc before
+  id=$(t3_uid t3dirty)
+  recovery_fixture "$id" running
+  printf '%s\n' dirty > "$CTRL_WT/dirty"
+  before=$(git -C "$CTRL_WT" rev-parse HEAD)
+  out=$(recover_control "$id" inspect); rc=$?
+  expect_code 0 "$rc" "$out"
+  assert_contains "$out" '"outcome":"observed"' "inspect sees the exact thread"
+  assert_absent "$CTRL_STATE/$id.t3-recovery.json" "inspect is read-only"
+  out=$(recover_control "$id" exit); rc=$?
+  expect_code 0 "$rc" "$out"
+  assert_contains "$out" '"outcome":"stopped"' "exit retained the lease"
+  out=$(recover_control "$id" relaunch --note 'The only remaining step is the local fixture.'); rc=$?
+  expect_code 0 "$rc" "$out"
+  assert_contains "$out" '"outcome":"replaced"' "relaunch started the verified replacement"
+  assert_equals dirty "$(cat "$CTRL_WT/dirty")" "dirty file survives"
+  assert_equals "$before" "$(git -C "$CTRL_WT" rev-parse HEAD)" "HEAD survives"
+  assert_grep 't3_binding_generation=1' "$CTRL_STATE/$id.meta" "replacement advances generation"
+  assert_equals "t3_thread_interrupt t3_thread_organize t3_thread_launch t3_thread_send" "$(t3_dispatch_types)" "exact mutation sequence"
+  jq -e --arg request "$(jq -r .id "$CTRL_STATE/$id.t3-recovery.json")" \
+    'select(.tool == "t3_thread_launch") | .arguments.clientRequestId == $request' "$LOG" >/dev/null \
+    || fail "native launch request ID must match the durable transaction"
+  pass "T3 manual recovery archives and replaces on the same dirty lease"
+}
+
+test_t3_recover_lost_launch_stays_held() {
+  local id out rc
+  id=$(t3_uid t3lost)
+  recovery_fixture "$id" completed
+  t3_world_set 'w.dropReplyTools = {t3_thread_launch: 1}'
+  out=$(recover_control "$id" relaunch --note 'Local fixture only.'); rc=$?
+  expect_code 1 "$rc" "$out"
+  out=$(recover_control "$id" relaunch --note 'Local fixture only.'); rc=$?
+  expect_code 1 "$rc" "$out"
+  assert_contains "$out" 'launch_unconfirmed' "unknown idle launch requires external correlation"
+  assert_equals "t3_thread_organize t3_thread_launch" "$(t3_dispatch_types)" "one launch and no send"
+  pass "T3 lost launch response fences duplicate launch"
+}
+
+test_t3_recover_send_reconciles_after_reauth() {
+  local id out rc
+  id=$(t3_uid t3resume)
+  recovery_fixture "$id" failed
+  recover_policy "$id" continue
+  t3_world_set 'w.dropReplyTools = {t3_thread_send: 1}'
+  out=$(recover_control "$id" recover); rc=$?
+  expect_code 1 "$rc" "$out"
+  t3_fake_credential "$CONFIG/t3code-token"
+  out=$(recover_control "$id" recover); rc=$?
+  expect_code 0 "$rc" "$out"
+  assert_contains "$out" '"outcome":"continued"' "exact marker resolves the send under a new credential"
+  out=$(recover_control "$id" recover); rc=$?
+  expect_code 0 "$rc" "$out"
+  assert_contains "$out" '"outcome":"budget_exhausted"' "persistent budget stops further recovery"
+  assert_equals "t3_thread_send" "$(t3_dispatch_types)" "one send across recovery and reauth"
+  pass "T3 continuation reconciles a committed send without replay"
+}
+
+test_t3_recover_switch_checks_readback() {
+  local id out rc drift
+  for drift in no yes; do
+    id=$(t3_uid "t3switch$drift")
+    recovery_fixture "$id" failed
+    recover_policy "$id" switch
+    touch "$CONFIG/t3-recovery-switch"
+    t3_world_set 'w.dropReplyTools = {t3_thread_configure: 1}'
+    if [ "$drift" = yes ]; then t3_world_set 'w.configureRuntimeMode = "read-only"'; fi
+    out=$(recover_control "$id" recover); rc=$?
+    expect_code 1 "$rc" "$out"
+    out=$(recover_control "$id" recover); rc=$?
+    if [ "$drift" = yes ]; then
+      expect_code 1 "$rc" "$out"
+      assert_contains "$out" configuration_drift "mode drift prevents continuation"
+    else
+      expect_code 0 "$rc" "$out"
+      assert_contains "$out" '"outcome":"continued"' "verified configuration resumes same thread"
+    fi
+  done
+  pass "T3 quota switch reconciles configure response loss and refuses mode drift"
+}
+
+test_t3_recover_human_wait_blocks() {
+  local id out rc
+  id=$(t3_uid t3human)
+  recovery_fixture "$id" failed
+  recover_policy "$id" continue
+  FM_FIXTURE_THREAD="$RECOVER_THREAD" t3_world_set 'w.threads[process.env.FM_FIXTURE_THREAD].pendingRequestCount=1'
+  out=$(recover_control "$id" recover); rc=$?
+  expect_code 1 "$rc" "$out"
+  assert_contains "$out" blocked_work "pending human request blocks recovery"
+  assert_equals "" "$(t3_dispatch_types)" "no recovery mutation"
+  pass "T3 recovery preserves a pending human request"
+}
+
+test_t3_recover_waits_for_detachment() {
+  local id out rc
+  id=$(t3_uid t3detach)
+  recovery_fixture "$id" completed
+  (cd "$CTRL_WT" && exec sleep 30) &
+  PROVIDER_PID=$!
+  out=$(recover_control "$id" relaunch --note 'Local fixture only.'); rc=$?
+  expect_code 1 "$rc" "$out"
+  assert_contains "$out" provider_attached "the old worktree still has a writer"
+  assert_equals "t3_thread_organize" "$(t3_dispatch_types)" "archive precedes detachment and launch"
+  kill "$PROVIDER_PID"
+  wait "$PROVIDER_PID" 2>/dev/null || true
+  PROVIDER_PID=
+  out=$(recover_control "$id" relaunch --note 'Local fixture only.'); rc=$?
+  expect_code 0 "$rc" "$out"
+  assert_contains "$out" '"outcome":"replaced"' "the held transaction resumes after detachment"
+  pass "T3 replacement retains the lease until the old process detaches"
+}
+
+test_t3_recover_replacement_requires_opt_in() {
+  local id out rc replacement group_call
+  id=$(t3_uid t3optin)
+  recovery_fixture "$id" failed
+  recover_policy "$id" replace
+  out=$(recover_control "$id" recover); rc=$?
+  expect_code 1 "$rc" "$out"
+  assert_contains "$out" replacement_disabled "a policy request alone cannot enable replacement"
+  assert_equals "" "$(t3_dispatch_types)" "disabled replacement sends no mutation"
+  touch "$CONFIG/t3-recovery-replace"
+  FM_FIXTURE_THREAD="$RECOVER_THREAD" t3_world_set '
+    w.threads[process.env.FM_FIXTURE_THREAD].group = {id:"af2df51c-bf12-45f9-b030-985031cb00fb", name:"Tooling"};
+  '
+  out=$(recover_control "$id" recover); rc=$?
+  expect_code 0 "$rc" "$out"
+  assert_contains "$out" '"outcome":"replaced"' "explicitly enabled failed scout replacement"
+  replacement=$(jq -r .thread <<< "$out")
+  assert_equals "t3_thread_organize t3_thread_launch t3_thread_group t3_thread_send" "$(t3_dispatch_types)" "replacement is grouped before it receives the recovery message"
+  group_call=$(t3_log_line_of 'r.tool === "t3_thread_group"')
+  assert_equals "$replacement" "$(t3_request "$group_call" 'r.arguments.threadId')" "only the replacement joins the group"
+  assert_equals af2df51c-bf12-45f9-b030-985031cb00fb "$(t3_request "$group_call" 'r.arguments.group.id')" "the replacement inherits the original thread's group"
+  pass "T3 automatic replacement requires its own home opt-in"
+}
+
+test_t3_recover_fences_competing_writers() {
+  local id out rc lock_ready holder i
+  id=$(t3_uid t3writers)
+  recovery_fixture "$id" completed
+  lock_ready="$CASE_DIR/lock-ready"
+  bash -c '
+    . "$1/bin/fm-wake-lib.sh"
+    lock=$2
+    fm_lock_try_acquire "$lock" || exit 1
+    release_fixture_lock() { fm_lock_release "$lock"; }
+    trap release_fixture_lock EXIT
+    touch "$3"
+    sleep 5
+  ' bash "$ROOT" "$CTRL_STATE/.t3-recovery-writer.lock" "$lock_ready" &
+  holder=$!
+  PROVIDER_PID=$holder
+  for i in $(seq 1 100); do
+    [ ! -f "$lock_ready" ] || break
+    sleep 0.05
+  done
+  [ -f "$lock_ready" ] || fail "competing lock did not start"
+  out=$(recover_control "$id" exit); rc=$?
+  expect_code 1 "$rc" "$out"
+  assert_contains "$out" "another T3 mutation" "competing writer holds the mutation authority"
+  FM_STATE_OVERRIDE="$CTRL_STATE" t3_run 'FM_T3CODE_CLIENT_REQUEST_ID=prior-sent fm_backend_t3code_turn_start "$1" "frozen digest"' "$RECOVER_THREAD"
+  expect_code 7 $? "a competing writer must preserve the prior uncertain send"
+  assert_equals "" "$(t3_dispatch_types)" "no mutation under another owner"
+  wait "$holder" || fail "competing writer fixture failed"
+  PROVIDER_PID=
+  pass "T3 recovery fences a competing writer"
+}
+
+crash_t3_controller() {
+  local tool=$1 id=$2 controller i lease_status
+  shift 2
+  FM_FIXTURE_TOOL="$tool" t3_world_set 'w.delayReplyTools = {[process.env.FM_FIXTURE_TOOL]: 2000}'
+  lease_status=$(jq -nc --arg id "$id" --arg wt "$(cd "$CTRL_WT" && pwd -P)" \
+    '[{path:$wt,status:"leased",lease_holder:$id,lease_id:"fixture-slot"}]')
+  env FM_HOME="$CASE_DIR/home" FM_STATE_OVERRIDE="$CTRL_STATE" FM_DATA_OVERRIDE="$CTRL_DATA" \
+    FM_CONFIG_OVERRIDE="$CONFIG" FM_CONTROL_EXIT_WAIT=3 PATH="$RECOVER_BINS:$PATH" \
+    FM_T3_TREEHOUSE_LOG="$CASE_DIR/treehouse.log" FM_T3_TREEHOUSE_STATUS="$lease_status" \
+    "$ROOT/bin/fm-control.sh" "$id" "$@" > "$CASE_DIR/crash.out" 2>&1 &
+  controller=$!
+  PROVIDER_PID=$controller
+  for i in $(seq 1 150); do
+    jq -e --arg tool "$tool" -s 'any(.[]; .tool == $tool and .replyDelayed == true)' "$LOG" >/dev/null && break
+    sleep 0.05
+  done
+  jq -e --arg tool "$tool" -s 'any(.[]; .tool == $tool and .replyDelayed == true)' "$LOG" >/dev/null || fail "$tool was not committed before killing the controller"
+  kill -KILL "$controller"
+  wait "$controller" 2>/dev/null || true
+  PROVIDER_PID=
+}
+
+test_t3_recover_after_controller_crash() {
+  local id out rc
+  id=$(t3_uid t3crash)
+  recovery_fixture "$id" completed
+  crash_t3_controller t3_thread_launch "$id" relaunch --note 'Only finish the local fixture.'
+  out=$(recover_control "$id" relaunch --note 'Only finish the local fixture.'); rc=$?
+  expect_code 1 "$rc" "$out"
+  assert_contains "$out" launch_unconfirmed "crashed owner leaves durable launch intent"
+  assert_equals "2" "$(jq '.threads | length' "$T3_FAKE_WORLD")" "the late response cannot create a duplicate replacement"
+  assert_grep "t3_thread_id=$RECOVER_THREAD" "$CTRL_STATE/$id.meta" "the late response cannot advance the crashed owner's binding"
+  pass "T3 controller crash during a committed launch fences retry and a late reply"
+}
+
+test_t3_recover_after_other_mutation_crashes() {
+  local id out rc tool verb status seen
+  for tool in t3_thread_interrupt t3_thread_organize t3_thread_configure t3_thread_send; do
+    id=$(t3_uid "t3${tool##*_}")
+    case "$tool" in
+      t3_thread_interrupt) verb="exit"; status=running ;;
+      t3_thread_organize) verb="exit"; status=completed ;;
+      *) verb=recover; status=failed ;;
+    esac
+    recovery_fixture "$id" "$status"
+    case "$tool" in
+      t3_thread_configure)
+        recover_policy "$id" switch
+        touch "$CONFIG/t3-recovery-switch"
+        ;;
+      t3_thread_send) recover_policy "$id" continue ;;
+    esac
+    crash_t3_controller "$tool" "$id" "$verb"
+    out=$(recover_control "$id" "$verb"); rc=$?
+    expect_code 0 "$rc" "$out"
+    case "$verb" in
+      exit) assert_contains "$out" '"outcome":"stopped"' "the exact terminal proof resumes exit" ;;
+      recover) assert_contains "$out" '"outcome":"continued"' "the exact response proof resumes continuation" ;;
+    esac
+    seen=$(jq -s --arg tool "$tool" '
+      [.[] | select(.tool == $tool and ($tool != "t3_thread_configure" or .arguments.modelSelection != null))] | length
+    ' "$LOG")
+    assert_equals 1 "$seen" "$tool must be journaled and reconciled once"
+  done
+  pass "T3 controller death reconciles exact interrupt, archive, configure and send effects"
+}
+
+test_t3_recover_does_not_replay_unknown_send() {
+  local id out rc
+  id=$(t3_uid t3sendheld)
+  recovery_fixture "$id" failed
+  recover_policy "$id" continue
+  t3_world_set 'w.dropReplyTools = {t3_thread_send: 1}'
+  out=$(recover_control "$id" recover); rc=$?
+  expect_code 1 "$rc" "$out"
+  t3_world_set 'w.failTools = {t3_thread_read:{code:"offline",message:"fixture outage"}}'
+  out=$(recover_control "$id" recover); rc=$?
+  expect_code 1 "$rc" "$out"
+  t3_fake_credential "$CONFIG/t3code-token"
+  FM_FIXTURE_THREAD="$RECOVER_THREAD" t3_world_set '
+    delete w.failTools;
+    w.threads[process.env.FM_FIXTURE_THREAD].items.push(
+      ...Array.from({length: 110}, () => ({type:"assistant_message", text:"bounded fixture activity"}))
+    );
+  '
+  out=$(recover_control "$id" recover); rc=$?
+  expect_code 1 "$rc" "$out"
+  assert_contains "$out" send_unconfirmed "a bounded activity miss after reauth proves no delivery outcome"
+  assert_equals "t3_thread_send" "$(t3_dispatch_types)" "outage and reauth never replay the send"
+  pass "T3 outage and truncated activity preserve the uncertain send"
+}
+
+test_t3_recover_rejects_new_run_during_stop() {
+  local id out rc
+  id=$(t3_uid t3stoprace)
+  recovery_fixture "$id" running
+  t3_world_set 'w.queueAfterInterrupt = "another run"'
+  out=$(recover_control "$id" exit); rc=$?
+  expect_code 1 "$rc" "$out"
+  assert_contains "$out" run_changed "a second run prevents archive after interrupt"
+  assert_equals "t3_thread_interrupt" "$(t3_dispatch_types)" "the intervening run is not archived"
+  pass "T3 recovery stops before archive when another run starts"
+}
+
+test_t3_recover_report_only_checks_local_status() {
+  local id out rc
+  id=$(t3_uid t3report)
+  recovery_fixture "$id" completed
+  mkdir -p "$CONFIG/t3-recovery"
+  printf '%s\n' '{"action":"report","run":"run-1","reportMissing":true,"goalClear":true}' > "$CONFIG/t3-recovery/$id.json"
+  printf '%s\n' 'done: the parent already has a checked result' > "$CTRL_STATE/$id.status"
+  out=$(recover_control "$id" recover); rc=$?
+  expect_code 1 "$rc" "$out"
+  assert_contains "$out" local_status_held "a durable report blocks a duplicate report-only turn"
+  assert_equals "" "$(t3_dispatch_types)" "no message after an existing report"
+  printf '%s\n' 'working: fixture already verified' > "$CTRL_STATE/$id.status"
+  out=$(recover_control "$id" recover); rc=$?
+  expect_code 0 "$rc" "$out"
+  assert_contains "$out" '"outcome":"continued"' "report-only turn on the recorded thread"
+  assert_grep 'Report only the already checked outcome' "$LOG" "no replay instructions are sent"
+  assert_equals "t3_thread_send" "$(t3_dispatch_types)" "a report starts one turn on the existing binding"
+  pass "T3 report-only recovery checks the local report before sending"
+}
+
+test_t3_recover_archive_reconciles_after_reply_loss() {
+  local id out rc
+  id=$(t3_uid t3archive)
+  recovery_fixture "$id" completed
+  t3_world_set 'w.dropReplyTools = {t3_thread_organize: 1}'
+  out=$(recover_control "$id" exit); rc=$?
+  expect_code 1 "$rc" "$out"
+  assert_contains "$out" archive_unconfirmed "an interrupted reply holds the initial operation"
+  out=$(recover_control "$id" exit); rc=$?
+  expect_code 0 "$rc" "$out"
+  assert_contains "$out" '"outcome":"stopped"' "exact archive readback resolves the operation"
+  assert_equals "t3_thread_organize" "$(t3_dispatch_types)" "archive was never replayed"
+  assert_grep "t3_thread_id=$RECOVER_THREAD" "$CTRL_STATE/$id.meta" "exit preserves the original binding"
+  pass "T3 archive reply loss reconciles through exact readback"
+}
+
+test_t3_recover_refuses_candidate_permission_drift() {
+  local id out rc
+  id=$(t3_uid t3candidate)
+  recovery_fixture "$id" completed
+  t3_world_set 'w.bindRuntimeMode = "approval-required"'
+  out=$(recover_control "$id" relaunch --note 'Only finish the local fixture.'); rc=$?
+  expect_code 1 "$rc" "$out"
+  assert_contains "$out" configuration_drift "unexpected replacement permissions fence handoff"
+  assert_equals "t3_thread_organize t3_thread_launch" "$(t3_dispatch_types)" "no handoff was sent to a mismatched candidate"
+  assert_equals candidate "$(jq -r .phase "$CTRL_STATE/$id.t3-recovery.json")" "known candidate remains available for reconciliation"
+  assert_grep "t3_thread_id=$RECOVER_THREAD" "$CTRL_STATE/$id.meta" "the archived binding stays canonical"
+  pass "T3 replacement refuses candidate permission drift before advancing the binding"
 }
 
 test_spawn_codex_refuses_tracked_codex_config() {
@@ -1598,7 +2031,7 @@ test_codex_cleanup_without_journal_needs_no_python() {
 }
 
 test_spawn_leases_slot_creates_thread_and_starts_launch_turn() {
-  local proj wt data state id out fb thread
+  local proj wt data state id out fb thread group_call
   id=$(t3_uid t3spawnz1)
   t3_task_id "$id"
   t3_case spawn
@@ -1610,11 +2043,16 @@ test_spawn_leases_slot_creates_thread_and_starts_launch_turn() {
   mkdir -p "$data/$id" "$state" "$CASE_DIR/home/state"
   write_spawn_brief "$data" "$id"
   touch "$state/.last-watcher-beat"
-  FM_T3_PROJ="$proj" t3_world_set 'w.projects[0].workspaceRoot = process.env.FM_T3_PROJ'
+  FM_T3_PROJ="$proj" FM_T3_PRIMARY_HOME="$CASE_DIR/home" t3_world_set '
+    w.projects[0].workspaceRoot = process.env.FM_T3_PROJ;
+    w.projects.push({id:"primary-project", workspaceRoot:process.env.FM_T3_PRIMARY_HOME});
+    w.threads.primary = {threadId:"primary", projectId:"primary-project", status:"running",
+      group:{id:"af2df51c-bf12-45f9-b030-985031cb00fb", name:"Tooling"}};
+  '
   fb=$(make_treehouse_fakebin "$CASE_DIR")
   out=$( HOME="$SPAWN_HOME" CLAUDE_CONFIG_DIR='' PATH="$fb:$PATH" FM_T3_TREEHOUSE_LOG="$LOG" FM_T3_TREEHOUSE_WT="$wt" \
     FM_ROOT_OVERRIDE="$ROOT" FM_HOME="$CASE_DIR/home" FM_STATE_OVERRIDE="$state" FM_DATA_OVERRIDE="$data" FM_CONFIG_OVERRIDE="$CONFIG" \
-    FM_PROJECTS_OVERRIDE="$CASE_DIR/unused-projects" FM_SPAWN_NO_GUARD=1 \
+    FM_PROJECTS_OVERRIDE="$CASE_DIR/unused-projects" FM_SPAWN_NO_GUARD=1 FM_SUPERVISOR_BACKEND='' FM_SUPERVISOR_TARGET='' \
     "$ROOT/bin/fm-spawn.sh" "$id" "$proj" claude --mode no-mistakes --yolo off --model claude-sonnet-5 --effort high --backend t3code 2>&1 )
   expect_code 0 $? "fm-spawn.sh --backend t3code should succeed against the fake T3 server"$'\n'"$out"
   assert_contains "$out" "spawned $id harness=claude kind=ship mode=no-mistakes yolo=off window=fm-$id worktree=$wt" \
@@ -1625,7 +2063,10 @@ test_spawn_leases_slot_creates_thread_and_starts_launch_turn() {
   assert_grep "worktree=$wt" "$state/$id.meta" "meta missing the leased worktree"
   thread=$(bash -c '. "$1"; fm_meta_get "$2" t3_thread_id' _ "$ROOT/bin/fm-backend.sh" "$state/$id.meta")
   case "$thread" in mcp:*) ;; *) fail "meta t3_thread_id should be the id T3 assigned, got '$thread'" ;; esac
-  [ "$(t3_dispatch_types)" = "t3_thread_launch t3_thread_send" ] || fail "spawn must launch an idle thread, then send the brief, got '$(t3_dispatch_types)'"
+  assert_equals "t3_thread_launch t3_thread_group t3_thread_send" "$(t3_dispatch_types)" "spawn launches and groups the idle worker before sending the brief"
+  group_call=$(t3_log_line_of 'r.tool === "t3_thread_group"')
+  assert_equals "$thread" "$(t3_request "$group_call" 'r.arguments.threadId')" "only the new worker joins the group"
+  assert_equals af2df51c-bf12-45f9-b030-985031cb00fb "$(t3_request "$group_call" 'r.arguments.group.id')" "spawn discovers the primary by its home project"
   [ "$(t3_log_line_of 'r.tool === "treehouse" && r.args === "get --lease --lease-holder '"$id"'" && r.cwd === "'"$proj"'"')" -gt 0 ] \
     || fail "spawn must lease the slot with treehouse get --lease --lease-holder <id> from the project"
   local create turn
@@ -1666,6 +2107,67 @@ test_spawn_leases_slot_creates_thread_and_starts_launch_turn() {
   [ "$(t3_log_line_of 'r.tool === "t3_thread_launch"')" -gt "$(t3_log_line_of 'r.tool === "treehouse"')" ] \
     || fail "the thread launch must follow the lease"
   pass "fm-spawn.sh --backend t3code: leases the slot, launches the thread on it, records metadata, sends the launch brief"
+}
+
+test_concurrent_fresh_t3_spawns_publish_distinct_leases() {
+  local first second proj wt_first wt_second data state fb release first_pid second_pid deadline
+  local first_thread second_thread
+  local -a spawn
+  t3_require_tomllib test_concurrent_fresh_t3_spawns_publish_distinct_leases || return 0
+  first=$(t3_uid t3concurrentclaude)
+  second=$(t3_uid t3concurrentcodex)
+  t3_case concurrent-spawn
+  proj="$CASE_DIR/spawn-project"; data="$CASE_DIR/data"; state="$CASE_DIR/state"
+  wt_first="$CASE_DIR/first-slot"; wt_second="$CASE_DIR/second-slot"
+  fm_git_worktree "$proj" "$wt_first" "fm/$first"
+  git -C "$proj" worktree add --quiet -b "fm/$second" "$wt_second"
+  mkdir -p "$data/$first" "$data/$second" "$state" "$CASE_DIR/home/state"
+  write_spawn_brief "$data" "$first"
+  write_spawn_brief "$data" "$second"
+  t3_trust_codex_project "$proj"
+  FM_T3_PROJ="$proj" t3_world_set 'w.projects[0].workspaceRoot = process.env.FM_T3_PROJ'
+  fb=$(make_treehouse_fakebin "$CASE_DIR")
+  release="$CASE_DIR/release-first-lease"
+  spawn=(env "HOME=$SPAWN_HOME" "CODEX_HOME=$T3_SPAWN_CODEX_HOME" CLAUDE_CONFIG_DIR=''
+    "PATH=$fb:$PATH" "FM_T3_TREEHOUSE_LOG=$LOG" "FM_ROOT_OVERRIDE=$ROOT" "FM_HOME=$CASE_DIR/home"
+    "FM_STATE_OVERRIDE=$state" "FM_DATA_OVERRIDE=$data" "FM_CONFIG_OVERRIDE=$CONFIG"
+    "FM_PROJECTS_OVERRIDE=$CASE_DIR/unused-projects" FM_SPAWN_NO_GUARD=1 "$ROOT/bin/fm-spawn.sh")
+
+  FM_T3_TREEHOUSE_WT="$wt_first" FM_T3_TREEHOUSE_RELEASE="$release" \
+    "${spawn[@]}" "$first" "$proj" claude --scout --model claude-sonnet-5 --backend t3code >"$CASE_DIR/first.out" 2>&1 &
+  first_pid=$!
+  deadline=$((SECONDS + 25))
+  until grep -qF "get --lease --lease-holder $first" "$LOG"; do
+    kill -0 "$first_pid" 2>/dev/null && [ "$SECONDS" -lt "$deadline" ] \
+      || fail "the first spawn did not reach Treehouse: $(cat "$CASE_DIR/first.out")"
+    sleep 0.05
+  done
+
+  FM_T3_TREEHOUSE_WT="$wt_second" FM_T3_TREEHOUSE_REQUIRE_META="$state/$first.meta" \
+    "${spawn[@]}" "$second" "$proj" codex --scout --model gpt-5.6-sol --backend t3code >"$CASE_DIR/second.out" 2>&1 &
+  second_pid=$!
+  deadline=$((SECONDS + 20))
+  until grep -qF "waiting up to 10s for another spawn" "$CASE_DIR/second.out"; do
+    kill -0 "$second_pid" 2>/dev/null && [ "$SECONDS" -lt "$deadline" ] \
+      || fail "the second spawn did not wait on the first: $(cat "$CASE_DIR/second.out")"
+    sleep 0.05
+  done
+  assert_absent "$state/$first.meta" "the first spawn should still be blocked at Treehouse"
+  assert_absent "$state/$second.meta" "the second spawn should still be waiting"
+  : > "$release"
+
+  wait "$first_pid" || fail "the first spawn failed: $(cat "$CASE_DIR/first.out")"
+  wait "$second_pid" || fail "the waiting spawn failed: $(cat "$CASE_DIR/second.out")"
+  grep -Fxq "worktree=$wt_first" "$state/$first.meta" || fail "the first task did not record its own slot"
+  grep -Fxq "worktree=$wt_second" "$state/$second.meta" || fail "the second task did not record its own slot"
+  first_thread=$(sed -n 's/^t3_thread_id=//p' "$state/$first.meta")
+  second_thread=$(sed -n 's/^t3_thread_id=//p' "$state/$second.meta")
+  [ -n "$first_thread" ] && [ -n "$second_thread" ] && [ "$first_thread" != "$second_thread" ] \
+    || fail "the two tasks did not record distinct threads"
+  t3_fake_calls t3_thread_send | jq -es --arg first "$first_thread" --arg second "$second_thread" \
+    'map(.threadId) | sort == ([$first, $second] | sort)' >/dev/null \
+    || fail "both threads should receive one brief: $(t3_dispatch_types)"
+  pass "concurrent Claude and Codex spawns serialize and publish distinct Treehouse leases"
 }
 
 test_spawn_codex_scout_writes_toml_env_with_traceparent() {
@@ -1811,28 +2313,62 @@ test_spawn_codex_secondmate_refuses_before_preparation() {
   pass "fm-spawn.sh --secondmate: configured T3 Codex refuses without preparing either home"
 }
 
+t3_state_mtime() {
+  node -e 'console.log(require("fs").statSync(process.argv[1], {bigint: true}).mtimeNs.toString())' "$1"
+}
+
 test_spawn_remote_secondmate_refuses_unsupported_backend_before_writes() {
-  local id home state state_mtime out
+  local route=${1:-registered} id home state registry state_mtime out marker spawn_root=$ROOT
   id=$(t3_uid t3remote)
-  t3_case spawn-remote-secondmate-unsupported-backend
+  t3_case "spawn-remote-secondmate-unsupported-backend-$route"
   home="$CASE_DIR/remote-home"
   state="$CASE_DIR/home/state"
+  marker="$state/.guard-watcher-stale-banner"
+  registry="$CASE_DIR/home/data/secondmates.md"
   mkdir -p "$home" "$state" "$CASE_DIR/home/data"
   printf -- '- %s - remote fixture (host: host-remote; root: %s; home: %s; scope: remote work; projects: alpha; added 2026-12-25)\n' \
-    "$id" "$CASE_DIR/remote-root" "$home" > "$CASE_DIR/home/data/secondmates.md"
-  printf 'previous episode\n' > "$state/.guard-watcher-stale-banner"
+    "$id" "$CASE_DIR/remote-root" "$home" > "$registry"
+  if [ "$route" = changes ]; then
+    mv "$registry" "$registry.remote"
+    printf -- '- %s - local fixture (home: %s; scope: local work; projects: alpha; added 2026-12-25)\n' \
+      "$id" "$home" > "$registry"
+    printf 'claude\n' > "$CONFIG/secondmate-harness"
+
+    # Publish the route change while the local T3 spawn resolves its configured harness.
+    spawn_root="$CASE_DIR/spawn-root"
+    mkdir -p "$spawn_root/bin"
+    cat > "$spawn_root/bin/fm-harness.sh" <<'SH'
+#!/usr/bin/env bash
+registry="$FM_DATA_OVERRIDE/secondmates.md"
+if [ "$1" = secondmate ] && [ -f "$registry.remote" ]; then
+  mv "$registry.remote" "$registry" || exit 1
+fi
+exec "$T3_TEST_ROOT/bin/fm-harness.sh" "$@"
+SH
+    cat > "$spawn_root/bin/fm-guard.sh" <<'SH'
+#!/usr/bin/env bash
+FM_ROOT_OVERRIDE="$T3_TEST_ROOT" exec "$T3_TEST_ROOT/bin/fm-guard.sh" "$@"
+SH
+    chmod +x "$spawn_root/bin/fm-harness.sh" "$spawn_root/bin/fm-guard.sh"
+  fi
+  printf 'previous episode\n' > "$marker"
   touch -t 200001010000 "$state"
-  state_mtime=$("$T3_PYTHON" -c 'import os, sys; print(os.stat(sys.argv[1]).st_mtime_ns)' "$state") || fail "could not read parent state mtime"
-  out=$(env -u FM_BACKEND -u FM_SPAWN_NO_GUARD HOME="$SPAWN_HOME" \
-    FM_ROOT_OVERRIDE="$ROOT" FM_HOME="$CASE_DIR/home" FM_STATE_OVERRIDE="$state" FM_DATA_OVERRIDE="$CASE_DIR/home/data" \
+  state_mtime=$(t3_state_mtime "$state") || fail "could not read parent state mtime"
+  out=$(env -u FM_BACKEND -u FM_SPAWN_NO_GUARD HOME="$SPAWN_HOME" T3_TEST_ROOT="$ROOT" \
+    FM_ROOT_OVERRIDE="$spawn_root" FM_HOME="$CASE_DIR/home" FM_STATE_OVERRIDE="$state" FM_DATA_OVERRIDE="$CASE_DIR/home/data" \
     FM_CONFIG_OVERRIDE="$CONFIG" FM_PROJECTS_OVERRIDE="$CASE_DIR/home/projects" \
-    "$ROOT/bin/fm-spawn.sh" "$id" codex --secondmate --backend t3code 2>&1)
+    "$ROOT/bin/fm-spawn.sh" "$id" --secondmate --backend t3code 2>&1)
   expect_code 1 $? "an unsupported remote secondmate backend must refuse before remote work"$'\n'"$out"
+  assert_absent "$registry.remote" "the remote registration must have been published during preflight"
   assert_contains "$out" "error: a remote secondmate runs only on the herdr or rex backend, not 't3code'" "the refusal must name the unsupported backend"
   assert_equals "" "$(t3_dispatch_types)" "the refusal must not mutate T3"
-  assert_equals 'previous episode' "$(cat "$state/.guard-watcher-stale-banner")" "the refusal must leave the watcher marker untouched"
-  assert_equals "$state_mtime" "$("$T3_PYTHON" -c 'import os, sys; print(os.stat(sys.argv[1]).st_mtime_ns)' "$state")" "the refusal must not create locks or metadata in parent state"
-  pass "fm-spawn.sh --backend t3code --secondmate: a remote route refuses before watcher bookkeeping or spawn locks"
+  assert_equals "previous episode at $state_mtime" "$(cat "$marker" 2>/dev/null || printf '<missing>') at $(t3_state_mtime "$state")" \
+    "the refusal must preserve the watcher marker and parent state directory timestamp"
+  pass "fm-spawn.sh --backend t3code --secondmate: a remote route ($route) refuses before watcher bookkeeping or spawn locks"
+}
+
+test_spawn_secondmate_route_change_refuses_before_writes() {
+  test_spawn_remote_secondmate_refuses_unsupported_backend_before_writes changes
 }
 
 # spawn_t3_secondmate <id> <home> <harness> <model> -> spawn output; status in $?
@@ -2978,7 +3514,25 @@ test_busy_classify_trusts_native_idle_and_busy
 test_control_lib_tables
 test_control_exit_refused_before_any_call
 test_control_relaunch_refused_before_any_dispatch
+test_t3_recover_preserves_dirty_lease
+test_t3_recover_uses_standard_codex_tier
+test_t3_recover_uses_standard_devin_speed
+test_t3_recover_lost_launch_stays_held
+test_t3_recover_send_reconciles_after_reauth
+test_t3_recover_switch_checks_readback
+test_t3_recover_human_wait_blocks
+test_t3_recover_waits_for_detachment
+test_t3_recover_replacement_requires_opt_in
+test_t3_recover_fences_competing_writers
+test_t3_recover_after_controller_crash
+test_t3_recover_after_other_mutation_crashes
+test_t3_recover_does_not_replay_unknown_send
+test_t3_recover_rejects_new_run_during_stop
+test_t3_recover_report_only_checks_local_status
+test_t3_recover_archive_reconciles_after_reply_loss
+test_t3_recover_refuses_candidate_permission_drift
 test_spawn_leases_slot_creates_thread_and_starts_launch_turn
+test_concurrent_fresh_t3_spawns_publish_distinct_leases
 test_claude_pr_tool_clause_version_boundary
 test_spawn_codex_preserves_tracked_codex_config
 test_tracked_codex_overlay_recovery
@@ -2993,6 +3547,7 @@ test_spawn_codex_scout_writes_toml_env_with_traceparent
 test_spawn_codex_requires_project_trust
 test_spawn_codex_secondmate_refuses_before_preparation
 test_spawn_remote_secondmate_refuses_unsupported_backend_before_writes
+test_spawn_secondmate_route_change_refuses_before_writes
 test_spawn_secondmate_runs_thread_in_home_with_env
 test_spawn_codex_secondmate_writes_toml_env
 test_spawn_refuses_t3code_when_token_rejected

@@ -37,11 +37,12 @@
 //     the harness's driver; the model must
 //     be one that instance lists; model default takes the project's default
 //     selection, which must name the same instance. A non-default effort
-//     replaces only the driver's reasoning option
-//     and keeps every other default option; every option is
-//     then checked against that model's descriptors. Exit 4 refuses.
+//     replaces the driver's reasoning option. Codex and Devin GPT get the
+//     standard speed option. Every kept or selected option is checked against
+//     that model's descriptors. Exit 4 refuses.
 //   fm-t3-mcp.mjs launch --project <id> --title <title> --model-selection <json>
 //       [--worktree <abs-path>] [--branch <name>] [--message-file <file>]
+//       [--supervisor-thread <id> | --supervisor-root <abs-path>]
 //     t3_thread_launch at runtimeMode full-access. With --worktree the
 //     workspace strategy is existing_worktree; without it, root (the project's
 //     own checkout). Reads the thread and checks its configuration with
@@ -155,6 +156,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
+import { recover } from "./fm-t3-recovery.mjs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -515,7 +517,11 @@ export async function gate(session, cred) {
       { environmentId, expected: cred.environment_id },
     );
   }
-  return { serverVersion: version, environmentId, serverVersionReported: envRead?.serverVersion ?? null, tools: [...names].sort() };
+  const exposes = (tool, key) =>
+    Object.hasOwn(listed.tools.find((entry) => entry.name === tool)?.inputSchema?.properties ?? {}, key);
+  return { serverVersion: version, environmentId, serverVersionReported: envRead?.serverVersion ?? null,
+    tools: [...names].sort(), exactInterrupt: exposes("t3_thread_interrupt", "runId"),
+    launchRequestId: exposes("t3_thread_launch", "clientRequestId") };
 }
 
 async function verifiedSession(flags) {
@@ -775,6 +781,23 @@ function optionProblem(model, option) {
   return `option '${option.id}' value '${option.value}' is not one of ${values.join(", ")} for model ${model.id}`;
 }
 
+const isGptModel = (model) => /^gpt-/i.test(model);
+
+function withModelOption(options, chosen) {
+  const kept = options ?? [];
+  return kept.some((o) => o.id === chosen.id) ? kept.map((o) => (o.id === chosen.id ? chosen : o)) : [...kept, chosen];
+}
+
+function withStandardSpeed(selection, driverKind) {
+  if (driverKind === "codex") {
+    return { ...selection, options: withModelOption(selection.options, { id: "serviceTier", value: "default" }) };
+  }
+  if (driverKind === "acpRegistry" && isGptModel(selection.model)) {
+    return { ...selection, options: withModelOption(selection.options, { id: "speed", value: "standard" }) };
+  }
+  return selection;
+}
+
 async function resolveSelection(flags) {
   const harness = need(flags, "harness");
   const driver = DRIVERS[harness];
@@ -809,14 +832,14 @@ async function resolveSelection(flags) {
     const chosen = { id: driver.effortOption, value: effort };
     const problem = optionProblem(model, chosen);
     if (problem) throw new Refusal("effort_unsupported", `backend=t3code cannot pass effort '${effort}' to harness '${harness}': ${problem}`);
-    const kept = options ?? [];
-    options = kept.some((o) => o.id === chosen.id) ? kept.map((o) => (o.id === chosen.id ? chosen : o)) : [...kept, chosen];
+    options = withModelOption(options, chosen);
   }
-  for (const option of options ?? []) {
+  const selection = withStandardSpeed({ ...base, ...(options !== undefined ? { options } : {}) }, provider.driverKind);
+  for (const option of selection.options ?? []) {
     const problem = optionProblem(model, option);
     if (problem) throw new Refusal("option_unsupported", `the selection for harness '${harness}' is not valid in T3's catalog: ${problem}`);
   }
-  return { ok: true, driverKind: provider.driverKind, selection: { instanceId, model: base.model, ...(options !== undefined ? { options } : {}) } };
+  return { ok: true, driverKind: provider.driverKind, selection };
 }
 
 // What a launch must read back: the workspace, full access, and exactly the
@@ -837,15 +860,49 @@ function bindingProblems(t, config, selection, worktree) {
   return problems;
 }
 
+function fleetGroup(owner, environmentId) {
+  if (owner.group != null) return owner.group;
+  const namespace = JSON.stringify(["firstmate fleet", environmentId, owner.threadId]);
+  const bytes = createHash("sha256").update(namespace).digest().subarray(0, 16);
+  bytes[6] = (bytes[6] & 0x0f) | 0x80;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = bytes.toString("hex");
+  const id = [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join("-");
+  return { id, name: `${owner.title?.trim().slice(0, 60) || "Firstmate"} crew` };
+}
+
+async function joinGroup(session, gate, thread, resolveGroup) {
+  if (!gate.tools.includes("t3_thread_group") || thread.archived || thread.group != null) return;
+  try {
+    const group = await resolveGroup();
+    if (!group?.id || !group.name) return;
+    const { id, name, icon } = group;
+    await session.call("t3_thread_group", {
+      action: "group", threadId: thread.threadId, group: { id, name, ...(icon ? { icon } : {}) },
+    });
+  } catch (error) {
+    if (error?.code === "no_thread") return;
+    console.error(`warning: could not confirm a T3 group for ${thread.threadId}: ${error.message}`);
+  }
+}
+
 async function launch(flags) {
   const worktree = flags.worktree;
   if (worktree !== undefined && !path.isAbsolute(worktree)) usage("--worktree must be an absolute path");
-  const selection = modelSelection(flags);
+  const supervisorThread = flags["supervisor-thread"];
+  const supervisorRoot = flags["supervisor-root"];
+  if (supervisorThread && supervisorRoot) usage("use only one supervisor selector");
+  if (supervisorRoot && !path.isAbsolute(supervisorRoot)) usage("--supervisor-root must be an absolute path");
+  let selection = modelSelection(flags);
   const message = flags["message-file"] ? readMessage(flags) : null;
   let session;
   let g;
   try {
     ({ session, gate: g } = await verifiedSession(flags));
+    const caps = await session.call("orchestrator_capabilities", {});
+    const provider = (caps?.providers ?? []).find((p) => p.providerInstanceId === selection.instanceId);
+    if (!provider) throw new Refusal("instance_unknown", `T3 has no provider instance '${selection.instanceId}'`);
+    selection = withStandardSpeed(selection, provider.driverKind);
   } catch (err) {
     if (err instanceof Refusal && err.exit !== 1) throw err;
     throw new Refusal(err instanceof Refusal ? err.code : "unexpected", `${err?.message ?? String(err)}; no thread was launched`, 8, err instanceof Refusal ? err.extra : {});
@@ -897,6 +954,15 @@ async function launch(flags) {
       archived ? 4 : 1,
       { threadId: out.threadId },
     );
+  }
+  if (supervisorThread || supervisorRoot) {
+    await joinGroup(session, g, { ...t, threadId: out.threadId }, async () => {
+      const owner = supervisorThread
+        ? threadOf(await session.call("t3_thread_read", { threadId: supervisorThread, limit: 1, runLimit: 1 }))
+        : await liveThreadForRoot(session, supervisorRoot, out.threadId);
+      if (!owner.threadId || owner.threadId === out.threadId || owner.archived || owner.relationshipToParent === "subagent") return null;
+      return fleetGroup(owner, g.environmentId);
+    });
   }
   return {
     ok: true,
@@ -1197,21 +1263,37 @@ async function threadForRoot(flags) {
   const rootPath = need(flags, "root");
   if (!path.isAbsolute(rootPath)) usage("--root must be an absolute path");
   const { session } = await verifiedSession(flags);
+  const thread = await liveThreadForRoot(session, rootPath);
+  return { ok: true, threadId: thread.threadId };
+}
+
+async function liveThreadForRoot(session, rootPath, excludeThread) {
   const project = await projectForRoot(session, rootPath);
   if (!project) throw new Refusal("no_thread", `T3 has no project rooted at ${rootPath}`, 5);
   const live = [];
   for (const item of await listThreads(session, project.id, ACTIVE_STATUSES)) {
-    if (item.relationshipToParent === "subagent") continue;
+    if (item.threadId === excludeThread || item.relationshipToParent === "subagent") continue;
     const t = threadOf(await session.call("t3_thread_read", { threadId: item.threadId, limit: 1, runLimit: 1 }));
     if (t.relationshipToParent === "subagent" || t.archived === true || t.archivedAt || (t.worktreePath ?? null) !== null) continue;
-    if (ACTIVE_STATUSES.includes(t.status)) live.push(item.threadId);
+    if (ACTIVE_STATUSES.includes(t.status)) live.push({ ...t, threadId: item.threadId });
   }
-  if (live.length === 1) return { ok: true, threadId: live[0] };
+  if (live.length === 1) return live[0];
   if (live.length === 0) throw new Refusal("no_thread", `no live T3 thread runs in ${rootPath}`, 5);
-  throw new Refusal("ambiguous_thread", `${live.length} live T3 threads run in ${rootPath} (${live.join(", ")}); set FM_SUPERVISOR_TARGET to the captain thread id`, 6, { threadIds: live });
+  const threadIds = live.map((t) => t.threadId);
+  throw new Refusal("ambiguous_thread", `${live.length} live T3 threads run in ${rootPath} (${threadIds.join(", ")}); set FM_SUPERVISOR_TARGET to the captain thread id`, 6, { threadIds });
+}
+
+async function recovery(flags) {
+  const verified = await verifiedSession(flags);
+  return recover(flags, {
+    ...verified, Refusal, liveProjects, optionProblem, isNotFound,
+    driverKind: (harness) => DRIVERS[harness]?.driverKind, isGptModel, withStandardSpeed, waitRun, readTail,
+    copyGroup: (thread, group) => joinGroup(verified.session, verified.gate, thread, () => group),
+  });
 }
 
 const VERBS = {
+  recovery,
   login,
   status,
   state,

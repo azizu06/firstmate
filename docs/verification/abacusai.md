@@ -193,7 +193,8 @@ end: workspaces=[] panes=[]; abacusai processes still running: 0
 ```
 
 The worker moved the steering message to `handled/` itself.
-Two spawns started at the same moment for one home are serialized by Firstmate: the second refused with `this home's task set is locked by another spawn`, so the two workers were spawned one after the other and then ran together.
+In this run, the second simultaneous spawn refused with `this home's task set is locked by another spawn`.
+The two workers were then spawned one after the other and ran together.
 The tmux scenario recorded the same scout and ship facts before this one, apart from the inbox acknowledgement (the interrupt landed first) and a teardown after landing.
 
 ### A project that ships Claude Code hooks

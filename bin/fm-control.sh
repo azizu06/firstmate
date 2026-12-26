@@ -4,6 +4,7 @@
 #
 # Usage: fm-control.sh <task-id> interrupt
 #        fm-control.sh <task-id> exit
+#        fm-control.sh <t3-task-id> inspect|recover
 #        fm-control.sh <task-id> relaunch [--harness <name>] [--model <name>]
 #                                         [--effort <level>] [--account <entry>]
 #                                         (--note <text> | --note-file <path>)
@@ -63,9 +64,6 @@
 #              endpoint, so this verb cannot tell a destroyed window from one on
 #              a tmux server it cannot address, and it will not claim a stop it
 #              cannot see.
-#              Refused on t3code before anything is sent: T3's `/mcp` tools
-#              have no session stop (bin/fm-control-lib.sh
-#              fm_control_backend_exit_supported); interrupt ends its turn.
 #   relaunch   Transactionally replace the running agent with a new one, in the
 #              SAME worktree - and the same endpoint whenever that endpoint
 #              still exists - on the same or a newly chosen
@@ -103,10 +101,6 @@
 #              The same pre-stop refusal applies to this home's worker tool
 #              exclusions (bin/fm-exclude-tools-lib.sh): a malformed list, or a
 #              replacement runtime that cannot hide the listed tools.
-#              Refused on t3code before anything is stopped: a T3 thread
-#              keeps its conversation, so a new turn or a provider change on
-#              it continues the same agent rather than a fresh one
-#              (fm_control_backend_relaunch_supported).
 #              --note is required for a ship or scout, whose replacement
 #              inherits the local copy but none of the conversation; a
 #              secondmate reconciles its own home's records at startup, so its
@@ -146,7 +140,7 @@
 #   - `exit` and `relaunch` require a backend with a recovery-grade agent-state
 #     classifier (tmux, herdr, rex, or t3code), because without one the "the
 #     agent stopped" postcondition cannot be proven. Relaunch also requires
-#     replacement support, which t3code lacks. zellij, orca, cmux, paseo, and tern are
+#     replacement support. zellij, orca, cmux, paseo, and tern are
 #     refused rather than reported as successful blind.
 #   - An ambiguous or unreadable endpoint state refuses; only a positively
 #     classified state acts (a Rex `unreadable` first goes through the absence
@@ -237,6 +231,9 @@ die() {  # <message>
 
 CONTROL_LOCK=
 CONTROL_LOCK_HELD=0
+T3_WRITER_LOCK=
+T3_META_LOCK=
+T3_MESSAGE_FILE=
 RELAUNCH_ACTIVE=0
 RELAUNCH_PHASE=start
 
@@ -251,6 +248,9 @@ control_cleanup() {
   if [ -n "${FM_COMPOSER_DIALOG_SINK:-}" ]; then
     rm -f "$FM_COMPOSER_DIALOG_SINK"
   fi
+  [ -z "$T3_MESSAGE_FILE" ] || rm -f -- "$T3_MESSAGE_FILE"
+  [ -z "$T3_META_LOCK" ] || fm_lock_release "$T3_META_LOCK" || true
+  [ -z "$T3_WRITER_LOCK" ] || fm_lock_release "$T3_WRITER_LOCK" || true
   if [ "$CONTROL_LOCK_HELD" = 1 ]; then
     CONTROL_LOCK_HELD=0
     fm_lock_release "$CONTROL_LOCK" || true
@@ -368,17 +368,15 @@ ID=$RAW_ID
 # live lease (contract: bin/fm-lease-lib.sh; no-op in homes without leases).
 # shellcheck source=bin/fm-lease-lib.sh
 . "$SCRIPT_DIR/fm-lease-lib.sh"
-fm_lease_guard "$ID" "lifecycle control (fm-control)"
-CONTROL_LOCK="$STATE/.control-$ID.lock"
-trap control_cleanup EXIT
-fm_lock_try_acquire "$CONTROL_LOCK" \
-  || die "another lifecycle action is already running for task $ID"
-CONTROL_LOCK_HELD=1
-# do_exit runs in a command substitution. That subshell does not run this
-# EXIT trap, so the parent has to hold the path the trap removes. Set it
-# only once the lock is held: a process that loses the lock runs the same
-# trap, and would remove the file the lock holder is reading.
-FM_COMPOSER_DIALOG_SINK=$STATE/$ID.composer-dialog
+if [ "$VERB" != inspect ]; then
+  fm_lease_guard "$ID" "lifecycle control (fm-control)"
+  CONTROL_LOCK="$STATE/.control-$ID.lock"
+  trap control_cleanup EXIT
+  fm_lock_try_acquire "$CONTROL_LOCK" \
+    || die "another lifecycle action is already running for task $ID"
+  CONTROL_LOCK_HELD=1
+  FM_COMPOSER_DIALOG_SINK=$STATE/$ID.composer-dialog
+fi
 META="$STATE/$ID.meta"
 if [ ! -f "$META" ]; then
   case "$RAW_ID" in
@@ -427,9 +425,69 @@ fm_control_harness_supported "$HARNESS" \
 FM_COMPOSER_HARNESS=$HARNESS
 
 fm_backend_validate "$BACKEND" || exit 1
-if [ "$BACKEND" = t3code ]; then
+if [ "$BACKEND" = t3code ] && [ "$VERB" = interrupt ]; then
   fm_backend_runtime_check t3code || exit 1
 fi
+
+record_control_park() {  # <outcome>
+  local park="$STATE/$ID.control-parked" tmp
+  tmp=$(mktemp "$STATE/.$ID.control-parked.XXXXXX") || return 1
+  if printf 'parked_at=%s outcome=%s\n' "$(date +%s)" "$1" > "$tmp" && mv -f "$tmp" "$park"; then
+    return 0
+  fi
+  rm -f "$tmp"
+  return 1
+}
+
+if [ "$BACKEND" = t3code ] && [ "$VERB" != interrupt ]; then
+  fm_backend_source t3code && fm_backend_t3code_tool_check || exit 1
+  [ "$DISCARD_COMPOSER" = 0 ] || die "T3 recovery has no terminal composer"
+  [ "$HARNESS_SET$MODEL_SET$EFFORT_SET$ACCOUNT_SET" = 0000 ] \
+    || die "T3 replacement preserves the recorded selection; use the recovery policy for an eligible quota switch"
+  [ ! -L "$META" ] || die "T3 recovery requires a regular task record"
+  t3_root=$(fm_treehouse_spawn_root "$FM_HOME") || die "could not resolve the Treehouse pool"
+  t3_args=(recovery --action "$VERB" --meta "$META" --home "$FM_HOME" --task "$ID")
+  [ -z "$t3_root" ] || t3_args+=(--treehouse-root "$t3_root")
+  if [ "$VERB" != inspect ]; then
+    [ "$KIND" = scout ] || [ "$KIND" = ship ] || die "T3 lasting roles require a separate home handover"
+    if [ "$VERB" = recover ]; then
+      t3_config=${FM_CONFIG_OVERRIDE:-$FM_HOME/config}
+      [ -f "$t3_config/t3-recovery/$ID.json" ] || die "no opt-in T3 recovery policy for task $ID"
+      t3_args+=(--policy "$t3_config/t3-recovery/$ID.json")
+      [ ! -f "$t3_config/t3-recovery-switch" ] || t3_args+=(--allow-switch yes)
+      if [ -f "$t3_config/t3-recovery-replace" ]; then
+        t3_args+=(--allow-replace yes)
+      fi
+    fi
+    t3_writer=$(fm_backend_t3code_writer_lock)
+    fm_lock_try_acquire "$t3_writer" || die "another T3 mutation owns this state directory"
+    T3_WRITER_LOCK=$t3_writer
+    t3_meta_lock=$(fm_meta_lock_path "$META") || exit 1
+    fm_lock_try_acquire "$t3_meta_lock" || die "task $ID metadata is in use"
+    T3_META_LOCK=$t3_meta_lock
+    t3_args+=(--lock "$CONTROL_LOCK" --meta-lock "$T3_META_LOCK" --writer-lock "$T3_WRITER_LOCK" --owner "$$" \
+      --timeout-ms "$(awk -v seconds="$EXIT_WAIT" 'BEGIN {printf "%d", seconds * 1000}')")
+    if [ "$VERB" = relaunch ]; then
+      [ -n "$NOTE" ] || die "T3 relaunch requires --note with checked progress and exactly the authorized remaining work"
+      T3_MESSAGE_FILE=$(mktemp "$STATE/.$ID.t3-checkpoint.XXXXXX") || exit 1
+      printf '%s\n' "$NOTE" > "$T3_MESSAGE_FILE" || exit 1
+      t3_args+=(--message-file "$T3_MESSAGE_FILE")
+    fi
+    t3_args+=(--brief-file "$DATA/$ID/brief.md")
+  fi
+  t3_result=$(fm_backend_t3code_mcp "${t3_args[@]}") || {
+    printf '%s\n' "$t3_result"
+    exit 1
+  }
+  t3_outcome=$(printf '%s' "$t3_result" | fm_backend_t3code_json_get outcome)
+  case "$t3_outcome" in
+    stopped) record_control_park stopped || die "T3 stopped, but its park record could not be written" ;;
+    replaced) rm -f -- "$STATE/$ID.control-parked" ;;
+  esac
+  printf '%s\n' "$t3_result"
+  exit 0
+fi
+case "$VERB" in inspect|recover) die "$VERB is available only for T3 task bindings" ;; esac
 
 # --- shared helpers ---------------------------------------------------------
 
@@ -806,21 +864,6 @@ retire_busy_incarnation() {
       clear_retired_meta_busy_gen "$gen" || true
     fi
   fi
-}
-
-# A stop this verb made is a park: state/<id>.control-parked tells the watcher
-# (bin/fm-watch.sh control_parked_stale_bound) that the stopped endpoint is
-# deliberate rather than stale, so its idle display is not re-alarmed. Only the
-# exit verb writes it; fm-spawn --relaunch drops it before any replacement starts, and
-# teardown removes it with the task's other records.
-record_control_park() {  # <outcome>
-  local park="$STATE/$ID.control-parked" tmp
-  tmp=$(mktemp "$STATE/.$ID.control-parked.XXXXXX") || return 1
-  if printf 'parked_at=%s outcome=%s\n' "$(date +%s)" "$1" > "$tmp" && mv -f "$tmp" "$park"; then
-    return 0
-  fi
-  rm -f "$tmp"
-  return 1
 }
 
 # --discard-composer: delete text the composer read proved pending, one clear

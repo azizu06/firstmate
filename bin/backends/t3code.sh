@@ -134,13 +134,22 @@ process.stdout.write(JSON.stringify(d.selection));
 # mis-bound thread may not read back archived. In each case spawn keeps the
 # lease; the helper owns those failure verdicts.
 fm_backend_t3code_thread_create() {  # <project-id> <title> <branch> <worktree> <model-selection-json> -> thread id
-  local project_id=$1 title=$2 branch=$3 worktree=$4 selection=$5 out rc
-  local -a args=(launch --project "$project_id" --title "$title" --model-selection "$selection")
+  local out
+  out=$(fm_backend_t3code_thread_create_record "$@") || return $?
+  printf '%s' "$out" | fm_backend_t3code_json_get threadId
+}
+
+fm_backend_t3code_thread_create_record() {
+  local project_id=$1 title=$2 branch=$3 worktree=$4 selection=$5
+  shift 5
+  local -a args=(launch --project "$project_id" --title "$title" --model-selection "$selection" "$@")
   [ -z "$branch" ] || args+=(--branch "$branch")
   [ -z "$worktree" ] || args+=(--worktree "$worktree")
-  out=$(fm_backend_t3code_mcp "${args[@]}") && rc=0 || rc=$?
-  [ "$rc" -eq 0 ] || return "$rc"
-  printf '%s' "$out" | fm_backend_t3code_json_get threadId || return 1
+  local rc
+  fm_backend_t3code_write "" fm_backend_t3code_mcp "${args[@]}" && return 0
+  rc=$?
+  [ "$rc" -ne 75 ] || return 8
+  return "$rc"
 }
 
 # fm_backend_t3code_thread_for_home <home>: the live T3 thread running the
@@ -198,7 +207,57 @@ process.stdout.write(require("crypto").createHash("sha256").update(require("fs")
 # only on acceptance or T3's typed refusal of the send: any other failure,
 # including one before the request went out, leaves the earlier attempt
 # unproven and reads 7.
-fm_backend_t3code_turn_start() {  # <thread-id> <text> [model-selection-json]
+fm_backend_t3code_writer_lock() {
+  printf '%s/.t3-recovery-writer.lock' "${FM_STATE_OVERRIDE:-$FM_HOME/state}"
+}
+
+fm_backend_t3code_journal_clear() {
+  local thread=$1 file dir
+  dir=${FM_STATE_OVERRIDE:-$FM_HOME/state}
+  for file in "$dir/"*.t3-recovery.json; do
+    [ -e "$file" ] || [ -L "$file" ] || continue
+    jq -e --arg thread "$thread" '
+      .version == 1 and (.phase == "continued" or .phase == "replaced" or .phase == "stopped" or
+        (.binding.thread != $thread and .candidate != $thread))
+    ' "$file" >/dev/null 2>&1 || {
+      printf '%s\n' "T3 mutation held by recovery journal ${file##*/}" >&2
+      return 1
+    }
+  done
+}
+
+fm_backend_t3code_write() {
+  if ! declare -F fm_lock_try_acquire >/dev/null; then
+    # shellcheck source=bin/fm-wake-lib.sh
+    . "${FM_BACKEND_T3CODE_HELPER%/*}/fm-wake-lib.sh" || return 1
+  fi
+  fm_backend_t3code_write_locked "$@"
+}
+
+fm_backend_t3code_write_locked() (
+  local thread=$1 lock
+  shift
+  lock=$(fm_backend_t3code_writer_lock)
+  if [ -d "${lock%/*}" ]; then
+    fm_lock_try_acquire "$lock" || return 75
+    trap 'fm_lock_release "$lock"' EXIT
+    fm_backend_t3code_journal_clear "$thread" || return 75
+  fi
+  "$@"
+)
+
+fm_backend_t3code_turn_start() {
+  local rc record
+  fm_backend_t3code_write "$1" fm_backend_t3code_turn_start_owned "$@" && return 0
+  rc=$?
+  [ "$rc" -eq 75 ] || return "$rc"
+  [ -z "${FM_T3CODE_CLIENT_REQUEST_ID:-}" ] || return 7
+  record=$(fm_backend_t3code_send_record "$1" "$2") || return 7
+  [ ! -e "$record" ] || return 7
+  return 1
+}
+
+fm_backend_t3code_turn_start_owned() {  # <thread-id> <text> [model-selection-json]
   local thread=$1 text=$2 file='' dir record='' id='' out rc=0 held=0
   dir="${FM_STATE_OVERRIDE:-$FM_HOME/state}/t3code-sends"
   if [ -n "${FM_T3CODE_CLIENT_REQUEST_ID:-}" ]; then
@@ -359,7 +418,7 @@ fm_backend_t3code_send_text_submit() {  # <thread-id> <text> <retries> <enter-sl
 # and print T3's own claim, confirmed by its run wait: confirmed,
 # not-running, or unconfirmed.
 fm_backend_t3code_native_interrupt() {  # <thread-id>
-  fm_backend_t3code_mcp interrupt --thread "$1" | fm_backend_t3code_json_get cancel
+  fm_backend_t3code_write "$1" fm_backend_t3code_mcp interrupt --thread "$1" | fm_backend_t3code_json_get cancel
 }
 
 fm_backend_t3code_send_key() {  # <thread-id> <key>
@@ -381,7 +440,11 @@ fm_backend_t3code_send_key() {  # <thread-id> <key>
 # active run (the helper's archive owns that proof). Archiving keeps the
 # transcript visible in T3. Idempotent: an archived thread with no active run,
 # or one the verified server no longer has, is already the end state.
-fm_backend_t3code_kill() {  # <thread-id>
+fm_backend_t3code_kill() {
+  fm_backend_t3code_write "$1" fm_backend_t3code_kill_owned "$1"
+}
+
+fm_backend_t3code_kill_owned() {
   local thread=$1 out exists
   out=$(fm_backend_t3code_thread_state "$thread") || return 1
   exists=$(printf '%s' "$out" | fm_backend_t3code_json_get exists) || return 1
@@ -395,7 +458,7 @@ fm_backend_t3code_kill() {  # <thread-id>
     return 0
   fi
   if printf '%s' "$out" | fm_backend_t3code_json_get activeRunId >/dev/null; then
-    fm_backend_t3code_native_interrupt "$thread" >/dev/null || return 1
+    fm_backend_t3code_mcp interrupt --thread "$thread" | fm_backend_t3code_json_get cancel >/dev/null || return 1
   fi
   out=$(fm_backend_t3code_mcp archive --thread "$thread") || return 1
   [ "$(printf '%s' "$out" | fm_backend_t3code_json_get closed)" = true ]
@@ -445,7 +508,7 @@ fm_backend_t3code_pending_requests() {  # <thread-id> -> requests JSON
 }
 
 fm_backend_t3code_answer_request() {  # <thread-id> <request-id> <answers-json-file>
-  fm_backend_t3code_mcp respond --thread "$1" --request "$2" --answers-file "$3" >/dev/null
+  fm_backend_t3code_write "$1" fm_backend_t3code_mcp respond --thread "$1" --request "$2" --answers-file "$3" >/dev/null
 }
 
 # --- native event wait ----------------------------------------------------------

@@ -216,10 +216,10 @@
 #   Every single-task invocation holds one task-id-scoped lock across backend
 #   creation through metadata publication, so concurrent same-id spawns serialize
 #   even when they select different backends. A fresh spawn first takes the
-#   per-home task-set lock and refuses rather than waits when another operation
-#   owns it. The refusal names another spawn or forced teardown when the recorded
-#   holder role is known, otherwise another operation. --relaunch is exempt
-#   because the existing task's control lock covers it.
+#   per-home task-set lock. It reports contention and waits up to 10 seconds
+#   for another fresh spawn to release the lock. A forced teardown or an
+#   unrecognized holder still triggers an immediate refusal. --relaunch is
+#   exempt because the existing task's control lock covers it.
 #   A fresh Treehouse-backed spawn also takes the project-identity lock in the local
 #   root Firstmate home's state directory before slot allocation and holds it through
 #   task metadata publication. Teardown holds that same lock while proving and
@@ -1412,6 +1412,14 @@ else
   fi
 fi
 
+spawn_secondmate_remote_flag() {  # <id>
+  secondmate_registry_field "$DATA/secondmates.md" "$1" remote 2>/dev/null || printf '0\n'
+}
+
+spawn_secondmate_route_changed() {  # <id>
+  echo "error: secondmate $1's remote route changed during spawn; retry with its current registration" >&2
+}
+
 spawn_remote_secondmate() {
   local id=$1 remote host root home harness positional model effort backend out rc meta tmp
   local remote_backend remote_target remote_harness remote_herdr_session registry_lock remote_lock remote_generation
@@ -1438,7 +1446,13 @@ spawn_remote_secondmate() {
     echo "error: secondmate registry could not be locked for remote spawn" >&2
     return 1
   fi
-  remote=$(secondmate_registry_field "$DATA/secondmates.md" "$id" remote 2>/dev/null || true)
+  remote=$(spawn_secondmate_remote_flag "$id")
+  if [ "$remote" != "$REMOTE_SECONDMATE" ]; then
+    fm_lock_release "$registry_lock" || true
+    fm_lock_release "$SPAWN_TASK_LOCK" || true
+    spawn_secondmate_route_changed "$id"
+    return 1
+  fi
   if [ "$remote" != 1 ]; then
     fm_lock_release "$registry_lock" || true
     fm_lock_release "$SPAWN_TASK_LOCK" || true
@@ -1529,10 +1543,10 @@ spawn_remote_secondmate() {
   # on the selected backend, and the remote home's config/backend never
   # overrides the selection.
   backend=$(spawn_remote_route_backend "$id")
-  if ! fm_backend_capable "$backend" remote-secondmate; then
+  if [ "$backend" != "$REMOTE_ROUTE_BACKEND" ]; then
     fm_lock_release "$registry_lock" || true
     fm_lock_release "$SPAWN_TASK_LOCK" || true
-    echo "error: a remote secondmate runs only on the herdr or rex backend, not '$backend'" >&2
+    spawn_secondmate_route_changed "$id"
     return 1
   fi
   # Gate the host before anything is published or transferred, so a host that
@@ -1756,6 +1770,7 @@ T3CODE_CLAUDE_CHANNEL_WRITTEN=0
 T3CODE_CREATE_UNCERTAIN=0
 T3CODE_LAUNCH_UNCONFIRMED=0
 T3CODE_PROJECT_ID=
+T3CODE_ENVIRONMENT_ID=
 T3CODE_MODEL_SELECTION=
 HERDR_LEASED=0
 HC_KEEP_LEASED=0
@@ -2461,8 +2476,9 @@ ARG3=
 FIRSTMATE_HOME=
 HARNESS=
 REMOTE_SECONDMATE=0
-if [ "$KIND" = secondmate ] && [ "$(secondmate_registry_field "$DATA/secondmates.md" "$ID" remote 2>/dev/null || true)" = 1 ]; then
-  REMOTE_SECONDMATE=1
+REMOTE_ROUTE_BACKEND=
+if [ "$KIND" = secondmate ]; then
+  REMOTE_SECONDMATE=$(spawn_secondmate_remote_flag "$ID")
 fi
 
 spawn_remote_route_backend() {  # <id>
@@ -2478,16 +2494,6 @@ spawn_remote_route_backend() {  # <id>
   printf '%s' "$backend"
 }
 
-# A remote secondmate selects its backend from the route rather than this
-# host's backend detection. Validate that route before the watcher or any
-# spawn lock can write; local T3 Codex launches must confirm trust there too.
-if [ "$RELAUNCH" -eq 0 ] && [ "$REMOTE_SECONDMATE" -eq 1 ]; then
-  remote_route_backend=$(spawn_remote_route_backend "$ID")
-  if ! fm_backend_capable "$remote_route_backend" remote-secondmate; then
-    echo "error: a remote secondmate runs only on the herdr or rex backend, not '$remote_route_backend'" >&2
-    exit 1
-  fi
-fi
 if [ "$RELAUNCH" -eq 0 ] && [ "$REMOTE_SECONDMATE" -eq 0 ]; then
   if [ "$BACKEND_SET" -eq 1 ]; then
     BACKEND=$BACKEND_ARG
@@ -2517,6 +2523,23 @@ if [ "$RELAUNCH" -eq 0 ] && [ "$REMOTE_SECONDMATE" -eq 0 ]; then
         exit 1
       fi
     fi
+  fi
+fi
+
+# Recheck the secondmate route after local preflight, before watcher or lock
+# writes. The registry-locked launch checks that this decision still holds.
+if [ "$KIND" = secondmate ]; then
+  remote_now=$(spawn_secondmate_remote_flag "$ID")
+  if [ "$remote_now" = 1 ]; then
+    REMOTE_ROUTE_BACKEND=$(spawn_remote_route_backend "$ID")
+    if ! fm_backend_capable "$REMOTE_ROUTE_BACKEND" remote-secondmate; then
+      echo "error: a remote secondmate runs only on the herdr or rex backend, not '$REMOTE_ROUTE_BACKEND'" >&2
+      exit 1
+    fi
+  fi
+  if [ "$remote_now" != "$REMOTE_SECONDMATE" ]; then
+    spawn_secondmate_route_changed "$ID"
+    exit 1
   fi
 fi
 
@@ -2563,32 +2586,43 @@ if [ "$RELAUNCH" -eq 0 ]; then
   # A relaunch is exempt: it republishes a task that already exists, so it is
   # already covered by that task's control lock, which the teardown preflight
   # tests.
-  #
-  # Refusing rather than waiting is the fail-closed direction: the home may be
-  # moments from removal, so there is nothing worth waiting for.
   SPAWN_TASK_SET_LOCK=$(fm_task_set_lock_path "$STATE") || {
     echo "error: could not resolve the task-set lock for $STATE" >&2
     exit 1
   }
-  if ! fm_lock_try_acquire "$SPAWN_TASK_SET_LOCK"; then
-    case "$(fm_lock_role "$SPAWN_TASK_SET_LOCK" 2>/dev/null || true)" in
+  spawn_task_set_wait_seconds=10
+  spawn_task_set_deadline=$((SECONDS + spawn_task_set_wait_seconds))
+  spawn_task_set_waiting=0
+  while ! fm_lock_try_acquire "$SPAWN_TASK_SET_LOCK" "" task-spawn; do
+    case "$(fm_lock_role "$SPAWN_TASK_SET_LOCK" || true)" in
       task-spawn)
-        echo "error: this home's task set is locked by another spawn; refusing to create task $ID rather than racing it" >&2
+        if [ "$spawn_task_set_waiting" = 0 ]; then
+          echo "waiting up to ${spawn_task_set_wait_seconds}s for another spawn to release this home's task-set lock before creating task $ID" >&2
+          spawn_task_set_waiting=1
+        fi
         ;;
       forced-teardown)
         echo "error: this home's task set is locked by a forced teardown; refusing to create task $ID rather than racing it" >&2
+        exit 1
         ;;
       *)
-        echo "error: this home's task set is locked by another operation; refusing to create task $ID rather than racing it" >&2
+        if [ -n "$FM_LOCK_HELD_PID" ] \
+          && [ "$(cat "$SPAWN_TASK_SET_LOCK/pid" 2>/dev/null || true)" = "$FM_LOCK_HELD_PID" ]; then
+          echo "error: this home's task set is locked by another operation; refusing to create task $ID rather than racing it" >&2
+          exit 1
+        fi
         ;;
     esac
-    exit 1
-  fi
-  if ! fm_lock_set_role "$SPAWN_TASK_SET_LOCK" task-spawn; then
-    fm_lock_release "$SPAWN_TASK_SET_LOCK" || true
-    echo "error: could not record task-set lock holder for spawn of $ID" >&2
-    exit 1
-  fi
+    sleep 0.1
+    if [ "$SECONDS" -ge "$spawn_task_set_deadline" ]; then
+      echo "error: timed out after ${spawn_task_set_wait_seconds}s waiting for this home's task-set lock; refusing to create task $ID" >&2
+      exit 1
+    fi
+    fm_backlog_directory_present "$STATE" "state directory" || {
+      echo "error: spawn refused: $FM_BACKLOG_TRANSITION_ERROR" >&2
+      exit 1
+    }
+  done
   SPAWN_TASK_SET_LOCK_HELD=1
   spawn_refuse_if_away_spend_cap
   spawn_require_relocated_queued_work
@@ -2600,10 +2634,6 @@ if [ "$KIND" = secondmate ]; then
     remote_spawn_rc=$?
   fi
   [ "$remote_spawn_rc" -eq 3 ] || exit "$remote_spawn_rc"
-  if [ "$REMOTE_SECONDMATE" -eq 1 ]; then
-    echo "error: secondmate $ID's remote route changed during spawn; retry with its current registration" >&2
-    exit 1
-  fi
 fi
 # Backend selection (data/fm-backend-design-d7): explicit --backend, else
 # FM_BACKEND env, else config/backend, else runtime auto-detection, else
@@ -5720,6 +5750,16 @@ EOF
     # worker, the home itself for a secondmate.
     T3CODE_PROJECT_ID=$(fm_backend_t3code_project_ensure "$PROJ_ABS") || exit 1
     T3CODE_MODEL_SELECTION=$(fm_backend_t3code_model_selection "$HARNESS" "${MODEL:-default}" "${EFFORT:-default}" "$T3CODE_PROJECT_ID") || exit 1
+    t3_supervisor_args=()
+    case "${FM_SUPERVISOR_BACKEND:-}" in
+      t3code|"")
+        if [ -n "${FM_SUPERVISOR_TARGET:-}" ]; then
+          t3_supervisor_args=(--supervisor-thread "$FM_SUPERVISOR_TARGET")
+        else
+          t3_supervisor_args=(--supervisor-root "$FM_HOME")
+        fi
+        ;;
+    esac
     if [ "$KIND" = secondmate ]; then
       # The home's own daemon and crew call the same server, so they read the
       # primary's credential through a link rather than a copy of the secret.
@@ -5732,12 +5772,11 @@ EOF
       # No worktree of its own: the root workspace strategy runs the thread in
       # the project's workspaceRoot, the home, on whatever branch it is on.
       T3CODE_CREATE_UNCERTAIN=1
-      T=$(fm_backend_t3code_thread_create "$T3CODE_PROJECT_ID" "$W" \
-        "$(git -C "$PROJ_ABS" branch --show-current 2>/dev/null || true)" "" "$T3CODE_MODEL_SELECTION") || {
+      t3_created=$(fm_backend_t3code_thread_create_record "$T3CODE_PROJECT_ID" "$W" \
+        "$(git -C "$PROJ_ABS" branch --show-current 2>/dev/null || true)" "" "$T3CODE_MODEL_SELECTION" "${t3_supervisor_args[@]+"${t3_supervisor_args[@]}"}") || {
           [ "$?" -eq 1 ] || T3CODE_CREATE_UNCERTAIN=0
           exit 1
         }
-      T3CODE_CREATE_UNCERTAIN=0
     else
       # A durable lease (bin/fm-home-seed.sh's pattern): there is no pane to run
       # the interactive `treehouse get` in, and a slot a live T3 thread points at
@@ -5757,13 +5796,15 @@ EOF
         exit 1
       }
       T3CODE_CREATE_UNCERTAIN=1
-      T=$(fm_backend_t3code_thread_create "$T3CODE_PROJECT_ID" "$W" \
-        "$(git -C "$WT" branch --show-current 2>/dev/null || true)" "$WT" "$T3CODE_MODEL_SELECTION") || {
+      t3_created=$(fm_backend_t3code_thread_create_record "$T3CODE_PROJECT_ID" "$W" \
+        "$(git -C "$WT" branch --show-current 2>/dev/null || true)" "$WT" "$T3CODE_MODEL_SELECTION" "${t3_supervisor_args[@]+"${t3_supervisor_args[@]}"}") || {
           [ "$?" -eq 1 ] || T3CODE_CREATE_UNCERTAIN=0
           exit 1
         }
-      T3CODE_CREATE_UNCERTAIN=0
     fi
+    T=$(printf '%s' "$t3_created" | fm_backend_t3code_json_get threadId) || exit 1
+    T3CODE_ENVIRONMENT_ID=$(printf '%s' "$t3_created" | fm_backend_t3code_json_get environmentId) || exit 1
+    T3CODE_CREATE_UNCERTAIN=0
     T3CODE_ABORT_CLEANUP=1
     ;;
   esac
@@ -7821,6 +7862,8 @@ preserve_relaunch_meta() {
   if [ "$BACKEND" = t3code ]; then
     echo "t3_thread_id=$T"
     echo "t3_project_id=$T3CODE_PROJECT_ID"
+    echo "t3_environment_id=$T3CODE_ENVIRONMENT_ID"
+    echo "t3_binding_generation=0"
   fi
   if [ "$BACKEND" = tern ]; then
     echo "tern_session_id=$TERN_SESSION_ID"

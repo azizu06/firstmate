@@ -2758,8 +2758,8 @@ EOF
   pass "a fresh spawn refuses to publish while a forced teardown owns the task set"
 }
 
-test_fresh_spawn_names_another_spawn_as_task_set_holder() {
-  local home subhome err rec held holder
+test_fresh_spawn_times_out_without_displacing_the_holder() {
+  local home subhome err rec held holder lock started rc=0
   rec=$(seed_task_set_lock_home taskset-two-spawns)
   IFS='|' read -r home subhome <<EOF
 $rec
@@ -2768,17 +2768,25 @@ EOF
   held=$(hold_task_set_lock "$subhome/state" task-spawn) \
     || fail "could not stage a fresh spawn holding the task-set lock"
   holder=${held%% *}
-  if FM_HOME="$subhome" FM_SPAWN_NO_GUARD=1 \
-    "$ROOT/bin/fm-spawn.sh" newtask "$subhome/projects/alpha" --scout >/dev/null 2>"$err"; then
-    kill "$holder" 2>/dev/null || true
-    fail "a fresh spawn published while another spawn owned the task set"
+  lock=${held#* }
+  started=$SECONDS
+  FM_HOME="$subhome" FM_SPAWN_NO_GUARD=1 \
+    "$ROOT/bin/fm-spawn.sh" newtask "$subhome/projects/alpha" --scout >/dev/null 2>"$err" || rc=$?
+  expect_code 1 "$rc" "a fresh spawn should refuse after the task-set wait expires"
+  grep -F "waiting up to 10s for another spawn" "$err" >/dev/null \
+    || fail "the wait did not identify the other spawn: $(cat "$err")"
+  grep -F "timed out after 10s waiting for this home's task-set lock" "$err" >/dev/null \
+    || fail "the refusal did not identify the wait timeout: $(cat "$err")"
+  [ "$((SECONDS - started))" -ge 9 ] && [ "$((SECONDS - started))" -lt 20 ] \
+    || fail "the spawn did not refuse within the lock-wait bound"
+  if [ "$(cat "$lock/pid" 2>/dev/null)" != "$holder" ] || ! kill -0 "$holder" 2>/dev/null; then
+    fail "a timed-out spawn displaced the live lock holder"
   fi
-  grep -F "task set is locked by another spawn" "$err" >/dev/null \
-    || fail "the refusal did not name the other spawn: $(cat "$err")"
   [ ! -e "$subhome/state/newtask.meta" ] || fail "a refused spawn published a task"
+  [ ! -e "$subhome/state/.spawn-newtask.lock" ] || fail "a refused spawn left its own task lock behind"
   kill "$holder" 2>/dev/null || true
   wait "$holder" 2>/dev/null || true
-  pass "a fresh spawn refusal identifies another spawn as the task-set holder"
+  pass "a fresh spawn times out and leaves the live task-set holder and task records alone"
 }
 
 test_fresh_remote_secondmate_spawn_refuses_while_task_set_is_owned() {
@@ -3197,7 +3205,7 @@ test_force_teardown_refuses_symlinked_descendant_state
 test_force_teardown_locks_descendant_with_absent_state
 test_force_teardown_refuses_while_a_task_is_being_published
 test_fresh_spawn_refuses_while_a_forced_teardown_owns_the_task_set
-test_fresh_spawn_names_another_spawn_as_task_set_holder
+test_fresh_spawn_times_out_without_displacing_the_holder
 test_fresh_remote_secondmate_spawn_refuses_while_task_set_is_owned
 test_secondmate_force_teardown_refuses_child_active_home_descendant
 test_secondmate_force_teardown_refuses_child_repo_descendant

@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, aziz/ci-t3-successor2-20261225]
+    branches: [main, aziz/ci-t3-part-a-20261226]
   pull_request:
     branches: [main]
     # labeled lets the full-ci go-ahead start the full suite; see the

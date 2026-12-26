@@ -666,7 +666,7 @@ _FM_LOCK_SELF_START=
 # the owner directory is published, so fm_lock_holder_alive can tell this
 # holder from a later process that reuses its pid.
 fm_lock_prepare_owner() {
-  local ownerdir=$1 mypid back
+  local ownerdir=$1 role=${2:-} mypid back
   fm_current_pid mypid || return 1
   printf '%s\n' "$mypid" > "$ownerdir/pid" 2>/dev/null || return 1
   back=$(cat "$ownerdir/pid" 2>/dev/null || true)
@@ -677,6 +677,7 @@ fm_lock_prepare_owner() {
   fi
   [ -z "$_FM_LOCK_SELF_START" ] \
     || printf '%s\n' "$_FM_LOCK_SELF_START" > "$ownerdir/pid-start" 2>/dev/null || true
+  [ -z "$role" ] || fm_lock_set_role "$ownerdir" "$role"
 }
 
 # fm_lock_holder_alive <lockdir> <pid>
@@ -825,7 +826,7 @@ fm_lock_wait_pending_mutation() {
 }
 
 fm_lock_try_create() {
-  local lockdir=$1 allowed_steal_owner=${2:-} ownerdir=
+  local lockdir=$1 allowed_steal_owner=${2:-} role=${3:-} ownerdir=
   local FM_LOCK_PENDING_PREVIOUS_PID FM_LOCK_PENDING_PID=
   FM_LOCK_OWNER_DIR=
   if [ "${BASH_VERSINFO[0]}" -lt 4 ]; then
@@ -857,7 +858,7 @@ fm_lock_try_create() {
     fm_lock_discard_owner "$ownerdir"
     return 1
   fi
-  if ! fm_lock_prepare_owner "$ownerdir"; then
+  if ! fm_lock_prepare_owner "$ownerdir" "$role"; then
     fm_lock_discard_owner "$ownerdir"
     return 1
   fi
@@ -1600,15 +1601,15 @@ fm_lock_try_acquire_steal_mutex() {  # <steal-lock>
   fm_lock_try_create "$lockdir"
 }
 
-fm_lock_try_acquire() {
-  local lockdir=$1 marker_publish_bound=${2:-} pid steal cur rc steal_owner primary_owner current
+fm_lock_try_acquire() {  # <lockdir> [marker-publish-bound] [role]
+  local lockdir=$1 marker_publish_bound=${2:-} role=${3:-} pid steal cur rc steal_owner primary_owner current
   FM_LOCK_HELD_PID=
   FM_LOCK_HELD_PATH=
   FM_LOCK_OWNER_DIR=
   FM_LOCK_RECOVERED_PID=
   FM_LOCK_RECLAIM_FAILED_PATH=
 
-  if fm_lock_try_create "$lockdir"; then
+  if fm_lock_try_create "$lockdir" "" "$role"; then
     return 0
   fi
 
@@ -1624,7 +1625,7 @@ fm_lock_try_acquire() {
     # - the hang reproduced by the self-held reclaim regression in
     # tests/fm-wake-queue.test.sh - so reclaim the abandoned hold instead.
     fm_lock_remove_path "$lockdir" || true
-    if fm_lock_try_create "$lockdir"; then
+    if fm_lock_try_create "$lockdir" "" "$role"; then
       return 0
     fi
     FM_LOCK_HELD_PID=$(cat "$lockdir/pid" 2>/dev/null || true)
@@ -1696,7 +1697,7 @@ fm_lock_try_acquire() {
   fi
   fm_lock_remove_path "$lockdir" stale || true
   rc=1
-  if fm_lock_try_create "$lockdir" "$steal_owner"; then
+  if fm_lock_try_create "$lockdir" "$steal_owner" "$role"; then
     rc=0
     # shellcheck disable=SC2034 # Read by sourcing callers after lock acquisition.
     FM_LOCK_RECOVERED_PID=$cur

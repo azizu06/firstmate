@@ -80,7 +80,8 @@ The file is part of the primary's inherited local material, so every secondmate 
 A task's `--model` must be a model that instance lists in T3's catalog.
 `--model default` uses the T3 project's default model only when its instance matches `config/t3code-instances`; otherwise it refuses and asks for an explicit `--model`.
 `--effort` rides as the driver's reasoning option, `effort` for claude, `reasoningEffort` for codex, or `thought_level` for gemini and devin, and must be one of the values the catalog lists for that model.
-An effort replaces only that option: `--model default` keeps every other project default option, such as Codex's service tier or Claude's fast mode, while an explicit model sends only the effort.
+Codex sends `serviceTier="default"` and Devin GPT sends `speed="standard"`, including when the project default selects a faster mode.
+The selection keeps other project defaults such as Claude's fast mode and applies any explicit effort.
 Every selected option, including a retained project default, must match a choice in the model's catalog.
 
 ### Capability gate
@@ -175,6 +176,14 @@ It then launches an idle thread with `t3_thread_launch` (the workspace strategy 
 It installs the harness hooks, records metadata, installs the [per-directory harness environment](#per-directory-harness-environment), and sends the encoded brief (the charter, for a secondmate) as the thread's first message with `t3_thread_send`.
 Exact call payloads are owned by `bin/fm-t3-mcp.mjs` and `bin/backends/t3code.sh`.
 
+On servers with `t3_thread_group`, spawn groups newly created workers and secondmates before sending their first message.
+It uses the configured T3 supervisor target or the [unique active supervisor for this home](#away-mode-supervisor-support).
+New threads inherit the supervisor's existing group across projects, including its name and icon.
+An ungrouped supervisor's new threads share a stable crew group keyed to the supervisor thread and T3 environment.
+Grouping writes only to the newly created thread and preserves any membership it already has.
+An absent group tool or unresolved supervisor allows the launch to proceed, and an unconfirmed grouping write warns and allows the launch to proceed without retrying the write.
+A T3 recovery replacement inherits the replaced thread's existing group under the same rules.
+
 `fm-peek.sh` renders the newest items of the thread's activity view as `[type/status] text` lines followed by a `t3code: status=<status> run=<active run>` line.
 T3 pages that view oldest first, so the helper starts from the thread's visible item count to read the tail.
 An ordinary metadata-routed `fm-send.sh` text steer becomes a durable steering-inbox record, and its doorbell is a `t3_thread_send` in `auto` mode, which starts an idle thread's next turn or steers the running one.
@@ -194,8 +203,7 @@ Escape and Ctrl-C are both a `t3_thread_interrupt`; Enter is a no-op and Ctrl-U 
 The control plane ([`agent-control.md`](agent-control.md)) reads the same status table.
 `interrupt` is a `t3_thread_interrupt` proven by the thread still reading alive afterwards.
 T3 stops its latest active run asynchronously and names it, so the `cancel=` verdict waits on exactly that run: `confirmed` when it reached a terminal status, `not-running` when there was no active run, else `unconfirmed`, even when a later queued run is already terminal or has started meanwhile.
-`exit` is refused before anything is sent: the V2 `/mcp` tools have no session stop, and an interrupt leaves the thread idle and alive, so no stop could be proven.
-`relaunch` is refused before anything is stopped: a T3 thread keeps its conversation, so a new turn continues the same agent, and a provider or model change through `t3_thread_configure` is a context handoff on that same thread rather than the fresh agent a relaunch promises.
+`exit` and `relaunch` use the [task recovery transaction](#task-recovery).
 
 The watcher and `fm-crew-state.sh` use the adapter's [thread status table](#restart-and-liveness-behavior) ahead of harness gates and hook records (source `t3code-native`), so a codex crew settles from T3's status even though codex has no verified hook writer.
 Native uncertainty stays unknown instead of falling through to a hook record or rendered fallback.
@@ -243,12 +251,45 @@ Thread persistence alone does not prove a live agent.
 - An archived thread whose run is still draining is not proven closed, so it reads `unknown unreadable` until the run ends.
 - An unreachable server, a refused gate, or a failed read reads `unknown unreadable`, which is never treated as proof that a replacement agent is safe.
 
-Inspect a failed worker's thread error before sending a new turn through its normal steer path.
-A new turn continues the same driver and transcript; `fm-control.sh relaunch` remains refused.
+Inspect a failed worker's thread error before deciding whether to continue or replace its [task binding](#task-recovery).
 Automatic secondmate recovery treats a failed run the same way: the thread is still readable, so recovery resumes it in place with one recovery turn instead of archiving it and launching a second thread, and the relaunch ledger bounds repeats.
 That turn tells the secondmate to re-read its `AGENTS.md` and config first, and startup still delivers its queued config re-read retries, because a resumed conversation does not re-read on its own the way a fresh launch does.
 A secondmate thread that reads missing is closed again through the idempotent archive before a replacement thread is launched, and when that close cannot be proven the thread and its record stay as recorded and nothing is spawned; other backends keep their existing best-effort close ([`bin/fm-secondmate-liveness-lib.sh`](../bin/fm-secondmate-liveness-lib.sh)).
 Teardown still requires a proven archive before returning the worktree.
+
+## Task recovery
+
+Run `bin/fm-control.sh <id> inspect` for the read-only binding and transaction verdict.
+The control path verifies the recorded T3 project, physical worktree, branch, and exact Treehouse lease holder before acting.
+For a Claude or Codex scout or ship, `exit` interrupts the observed run when necessary, verifies its terminal state, archives the thread, and waits for worktree processes to detach.
+It leaves the task record, transcript, backlog and lease available.
+`relaunch --note-file <file>` uses the same transaction and launches an idle replacement on the retained lease with the recorded model, options, and supported modes, applying the standard speed policy for Codex and Devin GPT.
+Devin GPT scouts and ships can also relaunch and recover through the T3 transaction.
+Put checked progress, completed or unresolved external effects, and the exact authorized remaining work in the note.
+The replacement inherits the existing worktree environment and receives the original brief as historical context followed by that note.
+The canonical task record advances only after exact idle-thread readback, then Firstmate sends the handoff.
+Task completion still requires the normal checked result and parent channel.
+
+For bounded automatic recovery, put a JSON policy in `config/t3-recovery/<id>.json` for an exact failed scout run.
+Set `run` to the inspected run ID and set `replaySafe` and `goalClear` to true only after verifying read-only or local replay-safe scope and no active native goal.
+Use `action` equal to `continue` for one continuation on the existing thread, or run `bin/fm-control.sh <id> recover` to apply the same policy manually.
+Before a Codex or Devin GPT recovery turn, Firstmate applies and verifies standard speed on the retained thread or its replacement.
+For a completed run, verify the missing parent report and use `action: "report"` and `reportMissing: true` with the exact run ID, then run `recover` manually.
+This sends a report-only request for an already checked outcome.
+A recorded result, open decision, or declared wait holds recovery.
+Quota switching additionally requires `config/t3-recovery-switch`, `action: "switch"`, `eligible: true`, `quota: "included"`, a fresh `expiresAt` in epoch milliseconds, and `selection` with exact `instanceId`, `model`, and optional `options`.
+The caller must verify eligible quota, account, capabilities, and cost before writing the policy.
+Automatic replacement additionally requires `config/t3-recovery-replace`, `action: "replace"`, `continuationUnavailable: true` based on a definitive refusal, and a nonempty `checkpoint` with the same evidence as a manual note.
+Recovery spends at most one automatic attempt per task record.
+
+Use `inspect` when any operation returns a held outcome.
+The private `state/<id>.t3-recovery.json` journal records intent before mutation, retains accepted IDs, and keeps the original binding and exact payload digest.
+Retry the same control verb to reconcile an interrupted transaction.
+A transaction that recorded a pre-policy speed selection can reconcile requests already sent, and holds before a new launch, reconfiguration, or handoff on that selection.
+A lost launch reply without a correlated thread ID stays held for operator reconciliation.
+A missing handoff marker never authorizes a resend.
+A held task keeps its lease until the transaction is reconciled.
+The existing Second Mate liveness path remains separate from this task recovery path.
 
 ## Push events and polling fallback
 
@@ -317,7 +358,6 @@ If a task's thread no longer reads back, release the task by hand:
   Unless `config/keep-ai-trailers` is present, the per-worktree environment selects Firstmate's Git commit hook to strip known AI trailers on Claude and Codex workers.
 - T3 also owns the Codex provider command, so Firstmate cannot apply the pane-backed worker's hook-disable or turn-end notify options.
   Firstmate's pane-backed hook-trust workaround therefore does not apply; supervision uses T3's [thread status table](#restart-and-liveness-behavior).
-- `fm-control.sh exit` is refused because the V2 `/mcp` tools have no session stop, and `relaunch` is refused because a thread keeps its conversation, so no fresh agent can replace it.
 - The WebSocket event stream is not available to an `mcp-client` credential; the [run wait](#push-events-and-polling-fallback) stands in for it.
 - A permission approval cannot be answered through `/mcp`; it waits for T3 Code itself.
 - Request-id deduplication holds within one T3 auth session only: every sign-in starts a new session, so resending an unconfirmed send, or retrying a frozen away-mode digest, after the captain signs in again can deliver it twice; verify such a message in T3 Code first.
