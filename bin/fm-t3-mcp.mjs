@@ -30,23 +30,24 @@
 //   fm-t3-mcp.mjs project-read --project <id>
 //     That project's record (defaultModelSelection included); exit 3 with
 //     code project_not_found when T3 lists no live project with that id.
-//   fm-t3-mcp.mjs resolve-selection --harness <claude|codex> --instance <id>
+//   fm-t3-mcp.mjs resolve-selection --harness <claude|codex|gemini|devin> --instance <id>
 //       --model <slug|default> --effort <level|default> [--project <id>]
 //     The model selection a launch sends, resolved against T3's own catalog
 //     (orchestrator_capabilities): the instance must exist, be usable, and run
-//     the harness's driver (claude: claudeAgent, codex: codex); the model must
+//     the harness's driver; the model must
 //     be one that instance lists; model default takes the project's default
 //     selection, which must name the same instance. A non-default effort
-//     replaces only the driver's reasoning option (claude: effort, codex:
-//     reasoningEffort) and keeps every other default option; every option is
+//     replaces only the driver's reasoning option
+//     and keeps every other default option; every option is
 //     then checked against that model's descriptors. Exit 4 refuses.
 //   fm-t3-mcp.mjs launch --project <id> --title <title> --model-selection <json>
 //       [--worktree <abs-path>] [--branch <name>] [--message-file <file>]
 //     t3_thread_launch at runtimeMode full-access. With --worktree the
 //     workspace strategy is existing_worktree; without it, root (the project's
-//     own checkout). Reads the thread and its t3_thread_configuration back and
-//     archives and refuses it unless T3 bound exactly that workspace, full
-//     access, instance, model, and every requested option value; a refused
+//     own checkout). Reads the thread and checks its configuration with
+//     t3_thread_configure. Archives and refuses the thread unless T3 bound
+//     the exact workspace, full access, instance, model, and every requested
+//     option value. A refused
 //     thread that does not then read back archived with no active run exits
 //     1, because it may still be live. A read-back that fails also archives
 //     and exits 1, since the thread exists but its binding is unproven. T3's
@@ -90,15 +91,14 @@
 //     and unconfirmed otherwise (timeout, or a wait that answered for a
 //     different run). T3 ends the run asynchronously after the request.
 //   fm-t3-mcp.mjs requests --thread <id>
-//     The thread's pending runtime requests: questions (each user-input
-//     request id with its questions, from t3_pending_request_list/read) and
-//     approvals, the count of pending requests those tools cannot see or
-//     answer (permission approvals, answered only in T3 Code itself). The
-//     signature names the question ids, the approval count, and the activity
+//     Returns each user-input request id and its questions via the list
+//     and read actions of t3_pending_request. The approvals count covers
+//     permission requests, answered only in T3 Code itself. The signature
+//     names the question ids, the approval count, and the activity
 //     item id of each approval T3 shows among the thread's last 100 items.
 //   fm-t3-mcp.mjs respond --thread <id> --request <request-id> --answers-file <file>
-//     t3_pending_request_respond with the JSON object in <file>, keyed by
-//     question id. It cannot approve a permission request.
+//     Sends the JSON object in <file>, keyed by question id, via the respond
+//     action of t3_pending_request. It cannot approve a permission request.
 //   fm-t3-mcp.mjs watch --thread <id>... --timeout-ms <n> [--escalated <id>=<signature>]...
 //     The T3 event wait for the watcher. It first reads every thread: one
 //     whose pending requests changed from its --escalated signature reports
@@ -155,6 +155,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
+import { recover } from "./fm-t3-recovery.mjs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -167,12 +168,10 @@ export const REQUIRED_TOOLS = [
   "t3_thread_interrupt",
   "t3_thread_organize",
   "t3_thread_list",
-  "t3_thread_configuration",
+  "t3_thread_configure",
   "t3_project_list",
   "t3_project_create",
-  "t3_pending_request_list",
-  "t3_pending_request_read",
-  "t3_pending_request_respond",
+  "t3_pending_request",
   "orchestrator_capabilities",
 ];
 const ENVIRONMENT_TOOL = "t3_environment_read";
@@ -210,6 +209,8 @@ const READ_LIMIT_MAX = 100;
 const DRIVERS = {
   claude: { driverKind: "claudeAgent", effortOption: "effort" },
   codex: { driverKind: "codex", effortOption: "reasoningEffort" },
+  gemini: { driverKind: "antigravity", effortOption: "thought_level" },
+  devin: { driverKind: "acpRegistry", effortOption: "thought_level" },
 };
 const REPEATABLE = new Set(["option", "thread", "escalated"]);
 // Every MCP session this invocation opened, ended when the verb returns.
@@ -308,8 +309,8 @@ export function readCredential(file, now = Date.now()) {
   let cred;
   try {
     cred = JSON.parse(readFileSync(file, "utf8"));
-  } catch (err) {
-    throw new Refusal("credential_unreadable", `T3 credential ${file} is not valid JSON: ${err.message}`);
+  } catch {
+    throw new Refusal("credential_unreadable", `T3 credential ${file} is unreadable or is not valid JSON; sign in again`);
   }
   for (const key of ["origin", "access_token", "expires_at", "environment_id"]) {
     if (!cred[key]) throw new Refusal("credential_unreadable", `T3 credential ${file} lacks ${key}; sign in again`);
@@ -515,7 +516,11 @@ export async function gate(session, cred) {
       { environmentId, expected: cred.environment_id },
     );
   }
-  return { serverVersion: version, environmentId, serverVersionReported: envRead?.serverVersion ?? null, tools: [...names].sort() };
+  const exposes = (tool, key) =>
+    Object.hasOwn(listed.tools.find((entry) => entry.name === tool)?.inputSchema?.properties ?? {}, key);
+  return { serverVersion: version, environmentId, serverVersionReported: envRead?.serverVersion ?? null,
+    tools: [...names].sort(), exactInterrupt: exposes("t3_thread_interrupt", "runId"),
+    launchRequestId: exposes("t3_thread_launch", "clientRequestId") };
 }
 
 async function verifiedSession(flags) {
@@ -761,20 +766,24 @@ function modelSelection(flags) {
   return sel;
 }
 
-// An option selection is valid when the model's catalog describes its id and,
-// for a select, lists its value; a boolean option takes a boolean.
-function optionProblem(model, option) {
+// T3's inline values are exhaustive, even when a boolean option lists only
+// false. Only the legacy {type: "boolean"} without a values array implies
+// both choices. Legacy selects list choice ids in options instead.
+export function optionProblem(model, option) {
   const descriptor = (model.options ?? []).find((d) => d.id === option.id);
   if (!descriptor) return `option '${option.id}' is not one model ${model.id} offers`;
-  if (descriptor.type === "boolean") return typeof option.value === "boolean" ? null : `option '${option.id}' takes true or false`;
-  const values = (descriptor.options ?? []).map((c) => c.id);
-  return values.includes(option.value) ? null : `option '${option.id}' value '${option.value}' is not one of ${values.join(", ")} for model ${model.id}`;
+  const values = Array.isArray(descriptor.values) ? descriptor.values
+    : descriptor.type === "boolean" ? [false, true]
+    : (descriptor.options ?? []).map((c) => c.id);
+  if (values.includes(option.value)) return null;
+  if (values.length === 2 && values.includes(false) && values.includes(true)) return `option '${option.id}' takes true or false`;
+  return `option '${option.id}' value '${option.value}' is not one of ${values.join(", ")} for model ${model.id}`;
 }
 
 async function resolveSelection(flags) {
   const harness = need(flags, "harness");
   const driver = DRIVERS[harness];
-  if (!driver) throw new Refusal("harness_unsupported", `backend=t3code supports only the claude and codex harnesses, not '${harness}'`);
+  if (!driver) throw new Refusal("harness_unsupported", `backend=t3code supports only the claude, codex, gemini and devin harnesses, not '${harness}'`);
   const instanceId = need(flags, "instance");
   const wantModel = need(flags, "model");
   const effort = need(flags, "effort");
@@ -874,7 +883,7 @@ async function launch(flags) {
   let config;
   try {
     t = threadOf(await session.call("t3_thread_read", { threadId: out.threadId, limit: 1, runLimit: 1 }));
-    config = await session.call("t3_thread_configuration", { threadId: out.threadId });
+    config = await session.call("t3_thread_configure", { threadId: out.threadId });
   } catch (e) {
     const archived = await archiveLaunched();
     throw new Refusal(
@@ -1035,17 +1044,16 @@ function threadOf(out) {
   return out?.thread ?? out ?? {};
 }
 
-// The pending runtime requests on one thread: the questions T3's
-// pending-request tools can read and answer, and the remainder of
-// pendingRequestCount, which are approvals those tools cannot see. Each
-// approval is identified by the id of its waiting approval_request item among
+// t3_pending_request lists only questions. The remaining requests in
+// pendingRequestCount are permission approvals. Each approval is identified
+// by the id of its waiting approval_request item among
 // the thread's last READ_LIMIT_MAX activity items, so an approval answered and
 // replaced by another between two reads is a new set; a pending request T3
 // shows no such item for is counted only.
 async function pendingOf(session, threadId, t) {
   const count = t.pendingRequestCount ?? 0;
   if (!count) return { questions: [], approvals: 0, approvalIds: [] };
-  const listed = await session.call("t3_pending_request_list", { threadId });
+  const listed = await session.call("t3_pending_request", { action: "list", threadId });
   const ids = [...new Set(listed?.requestIds ?? [])].sort();
   const approvals = Math.max(0, count - ids.length);
   if (!approvals) return { questions: ids, approvals, approvalIds: [] };
@@ -1066,7 +1074,7 @@ async function requests(flags) {
   const pending = await pendingOf(session, threadId, t);
   const questions = [];
   for (const requestId of pending.questions) {
-    const q = await session.call("t3_pending_request_read", { threadId, requestId });
+    const q = await session.call("t3_pending_request", { action: "read", threadId, requestId });
     questions.push({ requestId, questions: q?.questions ?? [] });
   }
   return { ok: true, threadId, pendingRequestCount: t.pendingRequestCount ?? 0, questions, approvals: pending.approvals, signature: pendingSignature(pending) };
@@ -1084,7 +1092,7 @@ async function respond(flags) {
   }
   if (!answers || typeof answers !== "object" || Array.isArray(answers)) usage("--answers-file must hold a JSON object keyed by question id");
   const { session } = await verifiedSession(flags);
-  await session.call("t3_pending_request_respond", { threadId, requestId, answers });
+  await session.call("t3_pending_request", { action: "respond", threadId, requestId, answers });
   return { ok: true, threadId, requestId };
 }
 
@@ -1208,7 +1216,16 @@ async function threadForRoot(flags) {
   throw new Refusal("ambiguous_thread", `${live.length} live T3 threads run in ${rootPath} (${live.join(", ")}); set FM_SUPERVISOR_TARGET to the captain thread id`, 6, { threadIds: live });
 }
 
+async function recovery(flags) {
+  const verified = await verifiedSession(flags);
+  return recover(flags, {
+    ...verified, Refusal, liveProjects, optionProblem, isNotFound,
+    driverKind: (harness) => DRIVERS[harness]?.driverKind, waitRun, readTail,
+  });
+}
+
 const VERBS = {
+  recovery,
   login,
   status,
   state,

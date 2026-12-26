@@ -162,8 +162,8 @@
 #   t3code is experimental (docs/t3code-backend.md): T3 Code
 #   owns the agent session, so the spawn leases a treehouse slot durably,
 #   launches a T3 thread on it, and sends the launch brief over T3's /mcp
-#   endpoint instead of typing into a pane; only claude and codex harnesses.
-#   The exports a pane would receive before launch travel as per-directory
+#   endpoint instead of typing into a pane.
+#   For Claude and Codex the exports a pane would receive before launch travel as per-directory
 #   harness config instead (spawn_t3code_env_install).
 #   A backend spawn refusal (missing dependency, version gate, unauthenticated
 #   socket, or unsupported secondmate mode) is terminal for that selected backend;
@@ -827,6 +827,8 @@ FM_HOME="${FM_HOME:-${FM_ROOT_OVERRIDE:-$FM_ROOT}}"
 . "$SCRIPT_DIR/fm-tasks-axi-lib.sh"
 # shellcheck source=bin/fm-backlog-transition-lib.sh
 . "$SCRIPT_DIR/fm-backlog-transition-lib.sh"
+# shellcheck source=bin/fm-watch-doorbell.sh
+. "$SCRIPT_DIR/fm-watch-doorbell.sh"
 
 resolve_directory_input() {
   local name=$1 path=$2 resolved raw_bytes
@@ -1039,9 +1041,6 @@ fm_backlog_directory_present "$STATE" "state directory" || {
 # Fail closed before any fleet mutation: a no-mistakes gate agent must never spawn
 # a direct report (see bin/fm-gate-refuse-lib.sh).
 fm_refuse_if_gate_agent
-# Skip the watcher guard when re-exec'd for one pair of a batch (FM_SPAWN_NO_GUARD is
-# set by the batch loop below), so the guard runs once for the batch, not once per pair.
-[ -n "${FM_SPAWN_NO_GUARD:-}" ] || "$FM_ROOT/bin/fm-guard.sh" || true
 KIND=ship
 KIND_SET=0
 HARNESS_ARG=
@@ -1529,13 +1528,7 @@ spawn_remote_secondmate() {
   # existed names none, so it is herdr. bin/fm-remote-doctor.sh gates that host
   # on the selected backend, and the remote home's config/backend never
   # overrides the selection.
-  backend=${BACKEND_ARG:-}
-  if [ -z "$backend" ] && [ -f "$meta" ]; then
-    backend=$(fm_meta_get "$meta" remote_backend)
-  fi
-  case "${backend:--}" in
-  -) backend=herdr ;;
-  esac
+  backend=$(spawn_remote_route_backend "$id")
   if ! fm_backend_capable "$backend" remote-secondmate; then
     fm_lock_release "$registry_lock" || true
     fm_lock_release "$SPAWN_TASK_LOCK" || true
@@ -1763,6 +1756,7 @@ T3CODE_CLAUDE_CHANNEL_WRITTEN=0
 T3CODE_CREATE_UNCERTAIN=0
 T3CODE_LAUNCH_UNCONFIRMED=0
 T3CODE_PROJECT_ID=
+T3CODE_ENVIRONMENT_ID=
 T3CODE_MODEL_SELECTION=
 HERDR_LEASED=0
 HC_KEEP_LEASED=0
@@ -2288,7 +2282,7 @@ if [ "${#POS[@]}" -gt 0 ] && [ "${POS[0]}" != "$idpart" ] && case "$idpart" in *
     pair_args=("${pair%%=*}" "${pair#*=}" "${shared_args[@]+"${shared_args[@]}"}")
     [ "$KIND" != scout ] || pair_args+=(--scout)
     pair_rc=0
-    FM_SPAWN_NO_GUARD=1 "$FM_ROOT/bin/fm-spawn.sh" "${pair_args[@]}" || pair_rc=$?
+    "$FM_ROOT/bin/fm-spawn.sh" "${pair_args[@]}" || pair_rc=$?
     if [ "$pair_rc" -eq "$FM_PROJECT_CAPACITY_DEFER_EXIT" ]; then
       echo "batch: DEFERRED ${pair%%=*} (${pair#*=}) - its project or this machine's lanes are at capacity, so it stays queued" >&2
       [ "$rc" -ne 0 ] || rc=$FM_PROJECT_CAPACITY_DEFER_EXIT
@@ -2383,6 +2377,152 @@ spawn_require_relocated_queued_work() {
     exit 1
   fi
 }
+
+spawn_resolve_fresh_args() {
+  if [ "$KIND" = secondmate ]; then
+    case "${POS[1]:-}" in
+    '' | claude | codex | opencode | pi | pi-signed | grok | kimi | cursor | gemini | muse | rovo | omp | agy | devin | commandcode | polytoken | cortex | kiro | hermes | abacusai)
+      ARG3=${POS[1]:-}
+      ;;
+    *' '*)
+      if [ "${#POS[@]}" -gt 2 ] || [ -d "${POS[1]}" ]; then
+        FIRSTMATE_HOME=${POS[1]}
+        ARG3=${POS[2]:-}
+      else
+        ARG3=${POS[1]}
+      fi
+      ;;
+    *)
+      FIRSTMATE_HOME=${POS[1]}
+      ARG3=${POS[2]:-}
+      ;;
+    esac
+  else
+    PROJ=${POS[1]}
+    ARG3=${POS[2]:-}
+  fi
+  [ -z "$HARNESS_ARG" ] || ARG3=$HARNESS_ARG
+}
+
+spawn_resolve_default_harness() {
+  if [ "$KIND" = secondmate ]; then
+    HARNESS=$("$FM_ROOT/bin/fm-harness.sh" secondmate "$ID")
+    harness_src='config/secondmate-harness (falling back to config/crew-harness)'
+  else
+    if [ -f "$CONFIG/crew-dispatch.json" ]; then
+      echo "error: config/crew-dispatch.json is active - pass an explicit harness resolved from the dispatch rules (the consultation backstop, so the rules are never silently skipped)." >&2
+      exit 1
+    fi
+    HARNESS=$("$FM_ROOT/bin/fm-harness.sh" crew)
+    harness_src='config/crew-harness'
+  fi
+}
+
+resolved_existing_dir() {
+  local path=$1
+  [ -d "$path" ] || {
+    echo "error: firstmate home does not exist or is not a directory: $path" >&2
+    return 1
+  }
+  cd "$path" && pwd -P
+}
+
+resolve_project_dir_arg() {
+  local path=$1
+  case "$path" in
+  projects/*) printf '%s/%s\n' "$PROJECTS" "${path#projects/}" ;;
+  *) printf '%s\n' "$path" ;;
+  esac
+}
+
+spawn_resolve_target() {
+  if [ "$KIND" = secondmate ]; then
+    if [ -z "$FIRSTMATE_HOME" ] && { [ -e "$STATE/$ID.meta" ] || [ -L "$STATE/$ID.meta" ]; }; then
+      fm_backlog_record_present "$STATE/$ID.meta" "task record" "$STATE" || {
+        echo "error: secondmate task record is unsafe: $FM_BACKLOG_TRANSITION_ERROR" >&2
+        exit 1
+      }
+      FIRSTMATE_HOME=$(grep '^home=' "$STATE/$ID.meta" | cut -d= -f2- || true)
+    fi
+    if [ -z "$FIRSTMATE_HOME" ]; then
+      FIRSTMATE_HOME=$(secondmate_registry_field "$DATA/secondmates.md" "$ID" home || true)
+    fi
+    [ -n "$FIRSTMATE_HOME" ] || {
+      echo "error: no firstmate home supplied or registered for $ID" >&2
+      exit 1
+    }
+  else
+    PROJ_ABS="$(cd "$(resolve_project_dir_arg "$PROJ")" && pwd)"
+  fi
+}
+
+PROJ=
+PROJ_ABS=
+ARG3=
+FIRSTMATE_HOME=
+HARNESS=
+REMOTE_SECONDMATE=0
+if [ "$KIND" = secondmate ] && [ "$(secondmate_registry_field "$DATA/secondmates.md" "$ID" remote 2>/dev/null || true)" = 1 ]; then
+  REMOTE_SECONDMATE=1
+fi
+
+spawn_remote_route_backend() {  # <id>
+  local backend meta
+  backend=${BACKEND_ARG:-}
+  meta="$STATE/$1.meta"
+  if [ -z "$backend" ] && [ -f "$meta" ]; then
+    backend=$(fm_meta_get "$meta" remote_backend)
+  fi
+  case "${backend:--}" in
+  -) backend=herdr ;;
+  esac
+  printf '%s' "$backend"
+}
+
+# A remote secondmate selects its backend from the route rather than this
+# host's backend detection. Validate that route before the watcher or any
+# spawn lock can write; local T3 Codex launches must confirm trust there too.
+if [ "$RELAUNCH" -eq 0 ] && [ "$REMOTE_SECONDMATE" -eq 1 ]; then
+  remote_route_backend=$(spawn_remote_route_backend "$ID")
+  if ! fm_backend_capable "$remote_route_backend" remote-secondmate; then
+    echo "error: a remote secondmate runs only on the herdr or rex backend, not '$remote_route_backend'" >&2
+    exit 1
+  fi
+fi
+if [ "$RELAUNCH" -eq 0 ] && [ "$REMOTE_SECONDMATE" -eq 0 ]; then
+  if [ "$BACKEND_SET" -eq 1 ]; then
+    BACKEND=$BACKEND_ARG
+    FM_BACKEND_DETECT_SIGNAL=""
+  else
+    # Called directly so the one detection that chose BACKEND also leaves
+    # FM_BACKEND_DETECT_SIGNAL for the meta's backend_detect= line below.
+    fm_backend_resolve
+    BACKEND=$FM_BACKEND_RESOLVED
+  fi
+
+  if [ "$BACKEND" = t3code ]; then
+    spawn_resolve_fresh_args
+    if [ -z "$ARG3" ]; then
+      spawn_resolve_default_harness
+    fi
+    if [ "${ARG3:-$HARNESS}" = codex ]; then
+      spawn_resolve_target
+      if [ "$KIND" = secondmate ]; then
+        PROJ_ABS=$(resolved_existing_dir "$FIRSTMATE_HOME")
+      else
+        PROJ_ABS=$(cd "$PROJ_ABS" && pwd -P)
+      fi
+      fm_backend_source t3code || exit 1
+      if ! fm_backend_t3code_codex_trusted "$PROJ_ABS" "$KIND"; then
+        echo "error: could not confirm that ${CODEX_HOME:-$HOME/.codex}/config.toml trusts $PROJ_ABS; Codex ignores an untrusted project's .codex/config.toml, so this T3 Codex thread would run without FM_TASK_ID, FM_TASK_INBOX, GOTMPDIR, and the core.hooksPath push guard Firstmate writes there; trust the project in the Codex configuration T3 uses ([projects.\"<main checkout>\"] trust_level = \"trusted\", see docs/t3code-backend.md#setup)" >&2
+        exit 1
+      fi
+    fi
+  fi
+fi
+
+[ -n "${FM_SPAWN_NO_GUARD:-}" ] || "$FM_ROOT/bin/fm-guard.sh" || true
+
 if [ "$RELAUNCH" -eq 1 ]; then
   SPAWN_CONTROL_LOCK="$STATE/.control-$ID.lock"
   control_owner=$(cat "$SPAWN_CONTROL_LOCK/pid" 2>/dev/null || true)
@@ -2461,6 +2601,10 @@ if [ "$KIND" = secondmate ]; then
     remote_spawn_rc=$?
   fi
   [ "$remote_spawn_rc" -eq 3 ] || exit "$remote_spawn_rc"
+  if [ "$REMOTE_SECONDMATE" -eq 1 ]; then
+    echo "error: secondmate $ID's remote route changed during spawn; retry with its current registration" >&2
+    exit 1
+  fi
 fi
 # Backend selection (data/fm-backend-design-d7): explicit --backend, else
 # FM_BACKEND env, else config/backend, else runtime auto-detection, else
@@ -2470,15 +2614,6 @@ fi
 # window_backend/fm_backend_of_meta already treat an absent backend= as tmux),
 # so the default path's meta stays byte-identical.
 if [ "$RELAUNCH" -eq 0 ]; then
-  if [ "$BACKEND_SET" -eq 1 ]; then
-    BACKEND=$BACKEND_ARG
-    FM_BACKEND_DETECT_SIGNAL=""
-  else
-    # Called directly so the one detection that chose BACKEND also leaves
-    # FM_BACKEND_DETECT_SIGNAL for the meta's backend_detect= line below.
-    fm_backend_resolve
-    BACKEND=$FM_BACKEND_RESOLVED
-  fi
   fm_backend_validate_spawn "$BACKEND" || exit 1
   fm_backend_source "$BACKEND" || exit 1
   if [ "$KIND" = secondmate ] && ! fm_backend_capable "$BACKEND" secondmate; then
@@ -2520,9 +2655,6 @@ if ! fm_lock_try_acquire "$SPAWN_TASK_LOCK"; then
   exit 1
 fi
 SPAWN_TASK_LOCK_HELD=1
-PROJ=
-ARG3=
-FIRSTMATE_HOME=
 RAW_LAUNCH=0
 
 # --relaunch adoption: every identity axis comes from the task's own validated
@@ -2744,29 +2876,9 @@ if [ "$RELAUNCH" -eq 1 ]; then
     echo "error: task $ID has no recorded harness; pass --harness to relaunch it" >&2
     exit 1
   }
-elif [ "$KIND" = secondmate ]; then
-  case "${POS[1]:-}" in
-  '' | claude | codex | opencode | pi | pi-signed | grok | kimi | cursor | gemini | muse | rovo | omp | agy | devin | commandcode | polytoken | cortex | kiro | hermes | abacusai)
-    ARG3=${POS[1]:-}
-    ;;
-  *' '*)
-    if [ "${#POS[@]}" -gt 2 ] || [ -d "${POS[1]}" ]; then
-      FIRSTMATE_HOME=${POS[1]}
-      ARG3=${POS[2]:-}
-    else
-      ARG3=${POS[1]}
-    fi
-    ;;
-  *)
-    FIRSTMATE_HOME=${POS[1]}
-    ARG3=${POS[2]:-}
-    ;;
-  esac
-else
-  PROJ=${POS[1]}
-  ARG3=${POS[2]:-}
+elif [ "$BACKEND" != t3code ]; then
+  spawn_resolve_fresh_args
 fi
-[ -z "$HARNESS_ARG" ] || ARG3=$HARNESS_ARG
 
 spawn_treehouse() {
   if [ -n "$SPAWN_TREEHOUSE_ROOT" ]; then
@@ -3053,7 +3165,7 @@ launch_template() {
     if [ "$kind" = secondmate ]; then
       printf '%s' 'codex __MODELFLAG____EFFORTFLAG____CODEXAPPROVALFLAG__ "$(__OPINPUT__ encode launch-brief < __BRIEF__)"'
     else
-      printf '%s' 'codex __MODELFLAG____EFFORTFLAG____CODEXAPPROVALFLAG__ --disable hooks -c "notify=[\"bash\",\"-c\",\"touch __TURNEND__\"]" "$(__OPINPUT__ encode launch-brief < __BRIEF__)"'
+      printf '%s' 'codex __MODELFLAG____EFFORTFLAG____CODEXAPPROVALFLAG__ --disable hooks -c __CODEXNOTIFY__ "$(__OPINPUT__ encode launch-brief < __BRIEF__)"'
     fi
     ;;
   opencode) printf '%s' 'OPENCODE_CONFIG_CONTENT='\''{"permission":{"*":"allow"}__EFFORTFLAG__}'\'' __OPENCODEBIN__ __MODELFLAG__--prompt "$(__OPINPUT__ encode launch-brief < __BRIEF__)"' ;;
@@ -3324,17 +3436,7 @@ case "$ARG3" in
   # config/secondmate-harness keeps governing secondmate launches across restarts.
   # The launch_template lookup below is the unverified-adapter guard for both
   # kinds: a harness with no template aborts the spawn.
-  if [ "$KIND" = secondmate ]; then
-    HARNESS=$("$FM_ROOT/bin/fm-harness.sh" secondmate "$ID")
-    harness_src='config/secondmate-harness (falling back to config/crew-harness)'
-  else
-    if [ -f "$CONFIG/crew-dispatch.json" ]; then
-      echo "error: config/crew-dispatch.json is active - pass an explicit harness resolved from the dispatch rules (the consultation backstop, so the rules are never silently skipped)." >&2
-      exit 1
-    fi
-    HARNESS=$("$FM_ROOT/bin/fm-harness.sh" crew)
-    harness_src='config/crew-harness'
-  fi
+  [ -n "$HARNESS" ] || spawn_resolve_default_harness
   LAUNCH=$(launch_template "$HARNESS" "$KIND") || {
     echo "error: no launch template for harness '$HARNESS' (from $harness_src or detection); pass a raw launch command to use an unverified adapter" >&2
     exit 1
@@ -3477,10 +3579,13 @@ fi
 
 case "$HARNESS" in
 devin)
-  DEVIN_BIN=$(command -v devin) || {
-    echo "error: devin executable not found on PATH" >&2
-    exit 1
-  }
+  DEVIN_BIN=
+  if [ "$BACKEND" != t3code ]; then
+    DEVIN_BIN=$(command -v devin) || {
+      echo "error: devin executable not found on PATH" >&2
+      exit 1
+    }
+  fi
   ;;
 commandcode)
   COMMANDCODE_BIN=$(command -v commandcode) || {
@@ -3696,10 +3801,6 @@ if [ -n "$WORKER_ACCOUNT" ] && [ "$HARNESS" = claude ]; then
     unset CLAUDE_CONFIG_DIR
   fi
 fi
-
-secondmate_registry_value() {
-  secondmate_registry_field "$DATA/secondmates.md" "$1" "$2"
-}
 
 resolve_kimi_binary() {
   local candidate dir fallback
@@ -4230,23 +4331,6 @@ claude_add_dirs_flag() {  # <kind> <state-dir> <data-dir> <code-root> <task-id>
   printf '%s' "$out"
 }
 
-resolved_existing_dir() {
-  local path=$1
-  [ -d "$path" ] || {
-    echo "error: firstmate home does not exist or is not a directory: $path" >&2
-    return 1
-  }
-  cd "$path" && pwd -P
-}
-
-resolve_project_dir_arg() {
-  local path=$1
-  case "$path" in
-  projects/*) printf '%s/%s\n' "$PROJECTS" "${path#projects/}" ;;
-  *) printf '%s\n' "$path" ;;
-  esac
-}
-
 path_is_ancestor_of() {
   local ancestor=$1 path=$2
   [ -n "$ancestor" ] || return 1
@@ -4343,27 +4427,13 @@ validate_firstmate_operational_dirs() {
   done
 }
 
-if [ "$KIND" = secondmate ]; then
-  if [ -z "$FIRSTMATE_HOME" ] && { [ -e "$STATE/$ID.meta" ] || [ -L "$STATE/$ID.meta" ]; }; then
-    fm_backlog_record_present "$STATE/$ID.meta" "task record" "$STATE" || {
-      echo "error: secondmate task record is unsafe: $FM_BACKLOG_TRANSITION_ERROR" >&2
-      exit 1
-    }
-    FIRSTMATE_HOME=$(grep '^home=' "$STATE/$ID.meta" | cut -d= -f2- || true)
-  fi
-  if [ -z "$FIRSTMATE_HOME" ]; then
-    FIRSTMATE_HOME=$(secondmate_registry_value "$ID" home || true)
-  fi
+if [ -z "$PROJ_ABS" ]; then
+  spawn_resolve_target
 fi
-
 if [ "$KIND" = secondmate ]; then
-  [ -n "$FIRSTMATE_HOME" ] || {
-    echo "error: no firstmate home supplied or registered for $ID" >&2
-    exit 1
-  }
-  PROJ_ABS=$(validate_firstmate_home_for_spawn "$ID" "$FIRSTMATE_HOME")
+  PROJ_ABS=$(validate_firstmate_home_for_spawn "$ID" "${PROJ_ABS:-$FIRSTMATE_HOME}")
   if [ -e "$DATA/secondmates.md" ] || [ -L "$DATA/secondmates.md" ]; then
-    if ! secondmate_registry_validate_bindings "$DATA/secondmates.md" resolve_path "$ID" "$FIRSTMATE_HOME"; then
+    if ! secondmate_registry_validate_bindings "$DATA/secondmates.md" resolve_path "$ID" "$PROJ_ABS"; then
       echo "error: $SECONDMATE_REGISTRY_ERROR" >&2
       exit 1
     fi
@@ -4423,7 +4493,6 @@ if [ "$KIND" = secondmate ]; then
     BRIEF="$DATA/$ID/brief.md"
   fi
 else
-  PROJ_ABS="$(cd "$(resolve_project_dir_arg "$PROJ")" && pwd)"
   WT=""
   BRIEF="$DATA/$ID/brief.md"
 fi
@@ -4718,6 +4787,10 @@ if [ "$KIND" = ship ]; then
   # Every protection the captain configured is validated before any endpoint
   # exists, so a worker never launches without it.
   if [ "$STANDING_FORGE" = external ]; then
+    if [ "$BACKEND" = t3code ] && { [ "$HARNESS" = gemini ] || [ "$HARNESS" = devin ]; }; then
+      echo "error: backend=t3code cannot install the required forge=external push guard for $HARNESS" >&2
+      exit 1
+    fi
     if [ "$YOLO" = on ]; then
       echo "error: --yolo on is refused for $ID: $PROJ_NAME is registered forge=external, where firstmate can neither observe nor perform the review tool's approval or merge; spawn with --yolo off" >&2
       exit 1
@@ -5603,7 +5676,7 @@ EOF
       validate_spawn_worktree "treehouse get --lease" "$WT (leased to $ID)"
       HC_CWD=$WT
     fi
-    HC_TERMINAL=$(fm_backend_hc_create_task "$HC_SES" "$W" "$HC_CWD") || exit 1
+    HC_TERMINAL=$(fm_backend_hc_create_task "$HC_SES" "$W" "$HC_CWD" "$PROJ_ABS") || exit 1
     T="$HC_SES:$HC_TERMINAL"
     ;;
   orca)
@@ -5640,9 +5713,6 @@ EOF
     if [ "$HARNESS" = codex ] && { [ "$KIND" = secondmate ] || git -C "$PROJ_ABS" ls-files --error-unmatch .codex/config.toml >/dev/null 2>&1; }; then
       "$SCRIPT_DIR/fm-t3code-codex-env.sh" check "$PROJ_ABS" || exit 1
     fi
-    if [ "$HARNESS" = codex ] && ! fm_backend_t3code_codex_trusted "$PROJ_ABS" "$KIND"; then
-      echo "warning: could not confirm that ${CODEX_HOME:-$HOME/.codex}/config.toml trusts $PROJ_ABS; Codex ignores an untrusted project's .codex/config.toml, so this T3 Codex thread would run without FM_TASK_ID, FM_TASK_INBOX, GOTMPDIR, and the core.hooksPath push guard Firstmate writes there; trust the project in the Codex configuration T3 uses ([projects.\"<main checkout>\"] trust_level = \"trusted\", see docs/t3code-backend.md#setup)" >&2
-    fi
     if [ "$HARNESS" = claude ] && [ "$KIND" != secondmate ] && git -C "$PROJ_ABS" ls-files --error-unmatch CLAUDE.local.md >/dev/null 2>&1; then
       echo "error: $PROJ_ABS tracks CLAUDE.local.md, which backend=t3code writes as the Claude task-worker channel statement; refusing to overwrite project instructions" >&2
       exit 1
@@ -5663,12 +5733,11 @@ EOF
       # No worktree of its own: the root workspace strategy runs the thread in
       # the project's workspaceRoot, the home, on whatever branch it is on.
       T3CODE_CREATE_UNCERTAIN=1
-      T=$(fm_backend_t3code_thread_create "$T3CODE_PROJECT_ID" "$W" \
+      t3_created=$(fm_backend_t3code_thread_create_record "$T3CODE_PROJECT_ID" "$W" \
         "$(git -C "$PROJ_ABS" branch --show-current 2>/dev/null || true)" "" "$T3CODE_MODEL_SELECTION") || {
           [ "$?" -eq 1 ] || T3CODE_CREATE_UNCERTAIN=0
           exit 1
         }
-      T3CODE_CREATE_UNCERTAIN=0
     else
       # A durable lease (bin/fm-home-seed.sh's pattern): there is no pane to run
       # the interactive `treehouse get` in, and a slot a live T3 thread points at
@@ -5688,13 +5757,15 @@ EOF
         exit 1
       }
       T3CODE_CREATE_UNCERTAIN=1
-      T=$(fm_backend_t3code_thread_create "$T3CODE_PROJECT_ID" "$W" \
+      t3_created=$(fm_backend_t3code_thread_create_record "$T3CODE_PROJECT_ID" "$W" \
         "$(git -C "$WT" branch --show-current 2>/dev/null || true)" "$WT" "$T3CODE_MODEL_SELECTION") || {
           [ "$?" -eq 1 ] || T3CODE_CREATE_UNCERTAIN=0
           exit 1
         }
-      T3CODE_CREATE_UNCERTAIN=0
     fi
+    T=$(printf '%s' "$t3_created" | fm_backend_t3code_json_get threadId) || exit 1
+    T3CODE_ENVIRONMENT_ID=$(printf '%s' "$t3_created" | fm_backend_t3code_json_get environmentId) || exit 1
+    T3CODE_CREATE_UNCERTAIN=0
     T3CODE_ABORT_CLEANUP=1
     ;;
   esac
@@ -6676,6 +6747,9 @@ require("fs").writeFileSync(file, `# Generated by Firstmate T3 Code\n[shell_envi
 ' "$WT/.codex/config.toml" "$@" || return 1
       exclude_path '.codex/config.toml'
       ;;
+    gemini|devin)
+      echo "warning: backend=t3code uses the $harness provider environment without Firstmate task variables or Git hooks" >&2
+      ;;
     *)
       echo "error: backend=t3code has no environment channel for harness '$harness'" >&2
       return 1
@@ -6692,6 +6766,9 @@ if [ "$RELAUNCH" -eq 1 ]; then
     echo "error: could not retire $RELAUNCH_PRIOR_HARNESS wiring for task $ID; refusing to arm the replacement" >&2
     exit 1
   }
+  # A replacement agent ends any fm-control exit park, so its own later death
+  # is reported rather than absorbed as that earlier deliberate stop.
+  rm -f "$STATE/$ID.control-parked"
 fi
 if [ "$HARNESS" = polytoken ] && [ "$RAW_LAUNCH" -eq 0 ]; then
   fm_polytoken_require_hooks_free "$WT" || exit 1
@@ -6762,6 +6839,10 @@ esac
 # command does not carry, so the record would never be updated.
 busy_notify_turnend=true
 WIRING_HARNESS=$HARNESS
+# T3 owns these providers. No CLI hook will close a local busy generation.
+case "$BACKEND:$HARNESS" in
+  t3code:gemini|t3code:devin) WIRING_HARNESS= ;;
+esac
 if [ "$KIND" = secondmate ]; then
   busy_notify_turnend=false
   if [ "$RAW_LAUNCH" -ne 0 ]; then
@@ -6781,6 +6862,12 @@ if [ "$KIND" = secondmate ]; then
     esac
   fi
 fi
+case "$WIRING_HARNESS" in
+  pi|pi-signed|omp|opencode)
+    turnend_hook_cmd=$(fm_watcher_doorbell_shell_cmd "$FM_ROOT/bin/fm-watch-doorbell.sh" "$STATE_REAL" "$CONFIG" "$TURNEND")
+    turnend_hook_js="\"$(json_escape "$turnend_hook_cmd")\""
+    ;;
+esac
 BUSY_GEN=
   case "$WIRING_HARNESS" in
   codex*)
@@ -7046,7 +7133,7 @@ const busyEvent = (state, event) =>
   });
 const touchTurnEnded = () =>
   new Promise((resolve) => {
-    execFile("touch", ["$TURNEND"], () => resolve());
+    execFile("/bin/sh", ["-c", $turnend_hook_js], () => resolve());
   });
 const eventType = (event) => event && (event.type || event.name) || "";
 const eventProperties = (event) => event && (event.properties || event.data) || {};
@@ -7176,7 +7263,7 @@ export const FmBusyState = async () => {
       }
       if (notifyTurnEnd) {
         await new Promise((resolve) => {
-          execFile("touch", ["$TURNEND"], () => resolve());
+          execFile("/bin/sh", ["-c", $turnend_hook_js], () => resolve());
         });
       }
     }
@@ -7229,7 +7316,7 @@ const busyEvent = (state: string, event: string) =>
     execFile("$FM_ROOT/bin/fm-busy-event.sh", [
       "apply", "$STATE_REAL", "$ID", state,
       "--gen", "$BUSY_GEN", "--source", "pi-ext", "--event", event,
-    ], () => resolve());
+    ], { env: { ...process.env, FM_CONFIG_OVERRIDE: "$(json_escape "$CONFIG")" } }, () => resolve());
   });
 export default function (pi: any) {
   let checkedExclusions = false;
@@ -7310,7 +7397,7 @@ export default function (pi: any) {
     await closeStream();
     return busyEvent("idle", "agent-settled");
   });
-  pi.on("turn_end", () => { if (notifyTurnEnd) execFile("touch", ["$TURNEND"]); });
+  pi.on("turn_end", () => { if (notifyTurnEnd) execFile("/bin/sh", ["-c", $turnend_hook_js]); });
   // A native harness can make progress inside one Pi turn. This separate
   // marker prevents false wedge alarms without fabricating a completed turn.
   let lastProgress = 0;
@@ -7351,7 +7438,7 @@ const busyEvent = (state: string, event: string) =>
     execFile("$FM_ROOT/bin/fm-busy-event.sh", [
       "apply", "$STATE_REAL", "$ID", state,
       "--gen", "$BUSY_GEN", "--source", "omp-ext", "--event", event,
-    ], () => resolve());
+    ], { env: { ...process.env, FM_CONFIG_OVERRIDE: "$(json_escape "$CONFIG")" } }, () => resolve());
   });
 export default function (pi: any) {
   pi.on("agent_start", () => busyEvent("busy", "agent-start"));
@@ -7359,7 +7446,7 @@ export default function (pi: any) {
     if (event && event.willContinue === true) return;
     return busyEvent("idle", "agent-end");
   });
-  pi.on("turn_end", () => { if (notifyTurnEnd) execFile("touch", ["$TURNEND"]); });
+  pi.on("turn_end", () => { if (notifyTurnEnd) execFile("/bin/sh", ["-c", $turnend_hook_js]); });
 }
 EOF
     ;;
@@ -7398,7 +7485,7 @@ EOF
     umask 077
     auth_file=$(mktemp "$GROK_AUTH_DIR/fm.XXXXXXXXXXXX")
     umask "$old_umask"
-    printf '%s\n' "$TURNEND" >"$auth_file"
+    printf '%s\n%s\n%s\n' "$TURNEND" "$FM_ROOT/bin/fm-watch-doorbell.sh" "$CONFIG" >"$auth_file"
     printf '%s\n' "${auth_file##*/}" >"$STATE/$ID.grok-turnend-token"
     sq_grok_auth_dir=$(shell_quote "$GROK_AUTH_DIR")
     cat >"$GROK_HOOKS_DIR/fm-turn-end.sh" <<EOF
@@ -7414,9 +7501,25 @@ IFS= read -r -n 256 first < "\$p" 2>/dev/null || [ -n "\$first" ] || exit 0
 case "\$first" in token=*) token=\${first#token=} ;; *) exit 0 ;; esac
 case "\$token" in fm.????????????) : ;; *) exit 0 ;; esac
 case "\$token" in *[!A-Za-z0-9._-]*) exit 0 ;; esac
-t=\$(cat "\$auth_dir/\$token" 2>/dev/null) || exit 0
+t=
+doorbell=
+cfg_dir=
+{
+  IFS= read -r t || [ -n "\$t" ] || exit 0
+  IFS= read -r doorbell || true
+  IFS= read -r cfg_dir || true
+} < "\$auth_dir/\$token" 2>/dev/null || exit 0
 case "\$t" in /*.turn-ended) : ;; *) exit 0 ;; esac
-touch "\$t" 2>/dev/null || true
+touch "\$t" 2>/dev/null || exit 0
+state_dir=\${t%/*}
+[ -n "\$cfg_dir" ] || exit 0
+case "\$doorbell" in
+  /*/fm-watch-doorbell.sh)
+    if [ -r "\$doorbell" ]; then
+      . "\$doorbell" >/dev/null 2>&1 && fm_watcher_ring_doorbell "\$state_dir" "\$cfg_dir" >/dev/null 2>&1 || true
+    fi
+    ;;
+esac
 exit 0
 EOF
     chmod +x "$GROK_HOOKS_DIR/fm-turn-end.sh"
@@ -7490,7 +7593,7 @@ EOF
     umask 077
     auth_file=$(mktemp "$KIMI_AUTH_DIR/fm.XXXXXXXXXXXX")
     umask "$old_umask"
-    printf '%s\n' "$TURNEND" >"$auth_file"
+    printf '%s\n%s\n%s\n' "$TURNEND" "$FM_ROOT/bin/fm-watch-doorbell.sh" "$CONFIG" >"$auth_file"
     printf '%s\n' "${auth_file##*/}" >"$STATE/$ID.kimi-turnend-token"
     printf 'token=%s\n' "${auth_file##*/}" >"$WT/.fm-kimi-turnend"
     exclude_path '.fm-kimi-turnend'
@@ -7720,6 +7823,8 @@ preserve_relaunch_meta() {
   if [ "$BACKEND" = t3code ]; then
     echo "t3_thread_id=$T"
     echo "t3_project_id=$T3CODE_PROJECT_ID"
+    echo "t3_environment_id=$T3CODE_ENVIRONMENT_ID"
+    echo "t3_binding_generation=0"
   fi
   if [ "$BACKEND" = tern ]; then
     echo "tern_session_id=$TERN_SESSION_ID"
@@ -7906,6 +8011,14 @@ if [ "$HARNESS" = rovo ]; then
   }
   LAUNCH=${LAUNCH//__ROVOCONFIGOVERRIDE__/$ROVOCONFIGOVERRIDE}
 fi
+case "$LAUNCH" in
+*__CODEXNOTIFY__*)
+  codex_doorbell_cmd=$(fm_watcher_doorbell_shell_cmd "$FM_ROOT/bin/fm-watch-doorbell.sh" "$STATE_REAL" "$CONFIG" "$TURNEND")
+  codex_notify_toml="notify=[\"bash\",\"-c\",\"$(json_escape "$codex_doorbell_cmd")\"]"
+  sq_codexnotify=$(shell_quote "$codex_notify_toml")
+  LAUNCH=${LAUNCH//__CODEXNOTIFY__/$sq_codexnotify}
+  ;;
+esac
 LAUNCH=${LAUNCH//__BRIEF__/$sq_brief}
 LAUNCH=${LAUNCH//__TURNEND__/$sq_turnend}
 LAUNCH=${LAUNCH//__PIEXT__/$sq_piext}

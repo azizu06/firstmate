@@ -3,9 +3,11 @@
 Audience: maintainer verification.
 
 Verified 2026-09-21 and re-verified 2026-09-22 on macOS arm64 with `devin 3000.11.1 (cc4e349ca55e)`.
+Re-checked the model listing and quota semantics on 2026-10-24 on macOS arm64 with `devin 3000.11.205 (6dea39440ae3)`.
+Refreshed the model listing on 2026-12-25 with `devin 3000.18.13 (ff4183aacc5a)`.
 The [adapter reference](../../.agents/skills/harness-adapters/references/harness/devin.md) owns operating facts; executable owners carry launch and state mechanics.
 This verification covers crewmates and scouts, with tmux as the exercised runtime backend and a Herdr 0.9.0 lab session for the lifecycle checks below.
-Primary, secondmate, ACP, and quota-provider integration are outside this guarantee.
+Primary, secondmate, and ACP integration are outside this guarantee.
 
 ## Refresh commands
 
@@ -38,6 +40,43 @@ ok - devin 3000.11.1 (cc4e349ca55e): idle interrupt sends one press; an open rev
 ok - devin 3000.11.1 (cc4e349ca55e): double Escape cancels, preserves agent, and invalidates busy state
 ok - devin 3000.11.1 (cc4e349ca55e): /quit and native -r session resume
 ```
+
+## 2026-10-24 model listing and quota semantics
+
+`devin --version` printed `devin 3000.11.205 (6dea39440ae3)`.
+At that date, `devin models list` marked `swe-2-high`, `swe-2-medium`, and `swe-2-max` Free and priced every other family, including SWE-2 Lightning.
+That listing priced Claude, GPT, Gemini, and Grok families.
+quota-axi 0.1.67 describes its Devin `included_quota` scope as the daily and weekly included windows, which Free models do not draw on and which priced usage continues past once zeroed.
+
+## 2026-12-25 model listing refresh
+
+`devin --version` printed `devin 3000.18.13 (ff4183aacc5a)`.
+`devin models list` printed these ordinary Free lines and representative priced Lightning, Priority, and Fusion lines.
+
+```text
+swe-2-1-medium            SWE-2.1 Medium            [262K context, Free]
+swe-2-1                   SWE-2.1                   [262K context, Free]
+swe-2-1-low               SWE-2.1 Low               [262K context, Free]
+swe-2-1-high              SWE-2.1 High              [262K context, Free]
+swe-2-1-xhigh             SWE-2.1 XHigh             [262K context, Free]
+swe-2-1-max               SWE-2.1 Max               [262K context, Free]
+swe-2-1-medium-lightning  SWE-2.1 Ultrafast Medium  [262K context, $5 / 1M Input · $0.5 / 1M Cached input · $25 / 1M Output]
+swe-2-1-priority          SWE-2.1 Priority          [262K context, $0.5 / 1M Input · $0.05 / 1M Cached input · $2.5 / 1M Output]
+swe-2-high              SWE-2 High              [262K context, Free]
+swe-2-medium            SWE-2 Medium            [262K context, Free]
+swe-2-max               SWE-2 Max               [262K context, Free]
+swe-2-medium-priority   SWE-2 Medium Priority   [262K context, $0.5 / 1M Input · $0.05 / 1M Cached input · $2.5 / 1M Output]
+swe-2-medium-lightning  SWE-2 Medium Ultrafast  [262K context, $1 / 1M Input · $0.1 / 1M Cached input · $5 / 1M Output]
+swe-2-flash-medium            SWE-2 Flash Medium            [262K context, Free]
+swe-2-flash-high              SWE-2 Flash High              [262K context, Free]
+swe-2-flash-max               SWE-2 Flash Max               [262K context, Free]
+swe-2-flash-medium-lightning  SWE-2 Flash Medium Ultrafast  [262K context, $1 / 1M Input · $0.1 / 1M Cached input · $5 / 1M Output]
+swe-2-flash-medium-priority   SWE-2 Flash Medium Priority   [262K context, $0.1 / 1M Input · $0.01 / 1M Cached input · $0.5 / 1M Output]
+fusion-claude-fable-5-2-high-sidekick-swe-2-1-medium                       Fusion (Claude Fable 5.2 High + SWE-2.1 Medium)                                 [1M context, $8 / 1M Input · $0.2 / 1M Cached input · $40 / 1M Output · Sidekick: Free]
+```
+
+The same listing prices Fusion lead-model lines even when their sidekick is marked Free.
+Model availability and pricing remain observations of this account and date, not an adapter-maintained catalog.
 
 ## Observed vendor surfaces
 

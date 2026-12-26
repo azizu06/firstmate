@@ -385,6 +385,7 @@ release_branch_leases() {
 activate() {
   local role pid identity
   mkdir -p "$STATE" || return 1
+  [ ! -e "$FM_HOME/state/.afk-service" ] || return 1
   if [ -f "$HOST_RECORD" ]; then
     # The predecessor host first, with room for its own cleanup (which stops
     # its engine and arms), before anything it left is stopped individually.
@@ -1078,6 +1079,10 @@ handle_wake() {  # <reason-lines>
   LAST_TURN=
   ENGINE_ERROR=0
   HEALTH_NOTE=
+  if [ -e "$FM_HOME/state/.afk-service" ]; then
+    HANDLE_WHY="the registered away service owns supervision"
+    return 1
+  fi
   TURN_POSTURE=attended
   ! fm_afk_contract_away_present "$STATE" || TURN_POSTURE=away
   first=$(printf '%s\n' "$reason" | head -n 1)

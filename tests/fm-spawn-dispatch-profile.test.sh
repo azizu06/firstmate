@@ -3102,7 +3102,7 @@ test_routing_log_falls_back_to_override_reason() {
   enable_dispatch_profile "$HOME_DIR"
   record_dispatch "$HOME_DIR" "$id" clear claude opus high
 
-  out=$(FM_ROUTE_REASON= run_ship_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" \
+  out=$(FM_ROUTE_REASON='' run_ship_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" \
     "$id" "$PROJ_DIR" --harness codex --model gpt-5 --effort high --dispatch-override 'codex quota healthier')
   status=$?
   expect_code 0 "$status" "override spawn should launch: $out"

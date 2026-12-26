@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Enter away mode and run the sub-supervisor daemon in a harness-tracked
-# foreground process when one is not already alive.
+# Enter away mode and run the sub-supervisor daemon in the
+# foreground when one is not already alive.
 #
 # Usage: fm-afk-start.sh
 #   Sets state/.afk (mode preserved on refresh, see fm_afk_flag_write) unless
@@ -13,23 +13,15 @@
 #       already cleared transactionally by bin/fm-afk-launch.sh.
 #
 # This file is sourceable: its BASH_SOURCE guard keeps main from running, while
-# exposing the daemon-lock helpers and fm_afk_clear_stale_artifacts. Sourcing it
+# exposing the lock ownership helpers and fm_afk_clear_stale_artifacts. Sourcing it
 # enables nounset and errexit; callers that need different shell options must
 # restore them explicitly.
 #
-# This is the COMMON daemon entry for every backend. HOW it becomes a tracked
-# background process differs by harness/backend and is owned elsewhere:
-#   - Harnesses with a native in-pane tracked-background tool (e.g. claude, grok)
-#     run this directly via that tool, so the daemon inherits the captain pane's
-#     env and auto-discovers it.
-#   - Harnesses with NO native background mechanism (e.g. pi) run this THROUGH
-#     bin/fm-afk-launch.sh, which creates a non-visible tracked terminal per
-#     backend (herdr tab/workspace, tmux detached session) and passes the
-#     captain pane in as FM_SUPERVISOR_TARGET so injection targets it, not the
-#     daemon's own new pane.
+# This is the COMMON daemon entry for every backend where a daemon still runs.
+# bin/fm-afk-launch.sh's header and --help own native, managed-terminal, and
+# operator-terminal launch procedures and supervisor targeting.
 # Do not wrap this in `nohup ... &`: Codex/herdr can reap fire-and-forget shell
-# children after the tool call returns, while a tracked background terminal stays
-# attached and has a real lifecycle.
+# children after the tool call returns.
 set -eu
 
 FM_AFK_START_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -37,6 +29,7 @@ FM_ROOT="${FM_ROOT_OVERRIDE:-$(cd "$FM_AFK_START_DIR/.." && pwd)}"
 FM_HOME="${FM_HOME:-${FM_ROOT_OVERRIDE:-$FM_ROOT}}"
 FM_AFK_STATE="${FM_STATE_OVERRIDE:-$FM_HOME/state}"
 FM_AFK_LOCK="$FM_AFK_STATE/.supervise-daemon.lock"
+FM_AFK_LAUNCH_LOCK="$FM_AFK_STATE/.afk-launch.lock"
 FM_AFK_DAEMON="$FM_AFK_START_DIR/fm-supervise-daemon.sh"
 
 # shellcheck source=bin/fm-wake-lib.sh
@@ -53,9 +46,10 @@ fm_afk_start_usage() {
 # .agents/skills/afk/SKILL.md "Stale-artifact lifecycle" owns the session contract.
 fm_afk_clear_stale_artifacts() {  # <state-dir>
   local state=$1
-  rm -f "$state/.subsuper-escalations" \
-        "$state/.subsuper-escalations.since" \
-        "$state/.subsuper-inject-wedged" \
+  if [ ! -e "$state/.subsuper-escalations.frozen" ] && [ ! -e "$state/.afk-service-handover" ]; then
+    rm -f "$state/.subsuper-escalations" "$state/.subsuper-escalations.since"
+  fi
+  rm -f "$state/.subsuper-inject-wedged" \
         "$state/.subsuper-unknown-acked" \
         "$state"/.subsuper-stale-* \
         "$state"/.subsuper-reported-stale-* \
@@ -108,6 +102,23 @@ daemon_lock_held_by_live_daemon() {
   daemon_pid_matches "$pid" "$owner"
 }
 
+fm_afk_launch_lock_owned() {  # [required owner pid]
+  local pid expected actual
+  [ -d "$FM_AFK_LAUNCH_LOCK" ] || return 1
+  pid=$(cat "$FM_AFK_LAUNCH_LOCK/pid" 2>/dev/null) || return 1
+  [ "$pid" = "${1:-$pid}" ] || return 1
+  expected=$(cat "$FM_AFK_LAUNCH_LOCK/pid-identity" 2>/dev/null) || return 1
+  actual=$(fm_pid_identity "$pid" 2>/dev/null) || return 1
+  [ -n "$expected" ] && [ "$actual" = "$expected" ]
+}
+
+fm_afk_launch_lock_release() {  # [owner pid, defaults to this launcher]
+  local pid
+  pid=$(cat "$FM_AFK_LAUNCH_LOCK/pid" 2>/dev/null || true)
+  [ "$pid" = "${1:-$$}" ] || return 0
+  rm -rf "$FM_AFK_LAUNCH_LOCK"
+}
+
 fm_afk_flag_write() {  # <state-dir> [mode]
   local state=$1 requested_mode=${2:-} lock="$1/.cursor-park-owner.lock" \
     pending attempt=0 status=1 mode
@@ -140,13 +151,30 @@ fm_afk_flag_write() {  # <state-dir> [mode]
   return 1
 }
 
+# shellcheck source=bin/fm-afk-service-lib.sh
+. "$FM_AFK_START_DIR/fm-afk-service-lib.sh"
+
 fm_afk_start_main() {
+  if [ "${1:-}" = --service ]; then
+    # shellcheck source=bin/fm-backend.sh
+    . "$FM_AFK_START_DIR/fm-backend.sh"
+    [ "$#" = 2 ] && fm_afk_service_admit "$2" || return 1
+    export FM_AFK_SERVICE_RUN="$2" FM_AFK_STATE_PREPARED=1
+    export FM_SUPERVISOR_BACKEND=t3code FM_SUPERVISOR_TARGET="$FM_AFK_SERVICE_TARGET"
+    export FM_DAEMON_PRIMARY_HARNESS=codex
+    FM_CONFIG_OVERRIDE=$(jq -er .config <<< "$FM_AFK_SERVICE") || return 1
+    export FM_CONFIG_OVERRIDE
+    exec "$FM_AFK_DAEMON"
+  fi
   case "${1:-}" in
     '' ) ;;
     -h|--help) fm_afk_start_usage; return 0 ;;
     * ) echo "usage: $(basename "${BASH_SOURCE[1]:-fm-afk-start.sh}")" >&2; return 2 ;;
   esac
 
+  fm_afk_service_paths || return 1
+  [ ! -e "$FM_AFK_SERVICE_RECORD" ] &&
+    [ ! -e "${FM_CONFIG_OVERRIDE:-$FM_HOME/config}/t3-away-service.json" ] || return 1
   mkdir -p "$FM_AFK_STATE"
   if [ "${FM_AFK_STATE_PREPARED:-0}" = 1 ]; then
     [ -f "$FM_AFK_STATE/.afk" ] || { echo "afk: launcher-prepared state is missing" >&2; return 1; }

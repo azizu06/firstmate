@@ -982,7 +982,14 @@ escalate_flush() {  # <state>
     log "inject skipped: $INJECT_LAST_FAILURE"
     return 1
   fi
+  if [ -e "$state/.afk-service-handover" ] && [ -z "${FM_AFK_SERVICE_RUN:-}" ]; then
+    return 1
+  fi
   if [ -f "$buf.frozen" ]; then
+    if [ -n "${FM_AFK_SERVICE_RUN:-}" ] || [ -e "$buf.frozen-service" ]; then
+      fm_afk_service_with_binding_lock escalate_service_receipt "$state" "$buf" || return 1
+      return 0
+    fi
     escalate_flush_frozen "$state" "$buf" || return 1
     [ -s "$buf" ] || return 0
   fi
@@ -1004,6 +1011,10 @@ escalate_flush() {  # <state>
   # safety net, but keeping the source single-line makes the intent explicit).
   msg=$(printf 'Supervisor escalate (%s event(s)): %s (pre-read; re-arm not needed — watcher daemon-managed)' "$ESCALATE_EVENTS" "$msg")
   [ "${FM_SUPERVISOR_BACKEND:-tmux}" != t3code ] || id="fm-digest-$(_now)-$$-$RANDOM$RANDOM"
+  if [ -n "${FM_AFK_SERVICE_RUN:-}" ]; then
+    fm_afk_service_with_binding_lock escalate_service_submit "$state" "$buf" "$msg" "$id"
+    return
+  fi
   if inject_msg "$msg" "$state" "" "$id"; then
     unknown_wake_acknowledge_flushed "$state" "$buf" \
       || log "unknown-wake acknowledgement write failed; a delivered unknown wake may escalate again"
@@ -1018,6 +1029,72 @@ escalate_flush() {  # <state>
     rm -f "$full"
   fi
   return 1
+}
+
+escalate_service_submit() {
+  local state=$1 buf=$2 msg=$3 id=$4 payload auth journal verdict=0
+  fm_afk_service_can_send || return 1
+  auth=$(fm_afk_service_auth) || return 1
+  fm_operational_input_encode away-supervisor "$msg" payload || return 1
+  journal=$(jq -ce --arg auth "$auth" --arg effectiveInstance "$FM_AFK_SERVICE_INSTANCE" '
+    . + {credentialFingerprint:$auth,$effectiveInstance}' <<< "$FM_AFK_SERVICE") || return 1
+  (
+    umask 077
+    fm_afk_service_write "$buf.frozen-msg" "$payload" &&
+      fm_afk_service_write "$buf.frozen-service" "$journal" &&
+      fm_afk_service_write "$buf.frozen" "$(printf 'since=%s\nid=%s\n' "$(cat "$buf.since")" "$id"; cat "$buf")"
+  ) || return 1
+  if fm_afk_service_can_send && [ "$(fm_afk_service_auth)" = "$auth" ]; then
+    FM_T3CODE_CLIENT_REQUEST_ID=$id fm_backend_t3code_turn_start "$FM_AFK_SERVICE_TARGET" "$payload" || verdict=$?
+    if [ "$verdict" -eq 0 ]; then
+      escalate_service_receipt "$state" "$buf"
+      return
+    fi
+    [ "$verdict" -eq 3 ] || return 1
+  fi
+  rm -f "$buf.frozen" "$buf.frozen-service" "$buf.frozen-msg" "$buf.next-since"
+  return 1
+}
+
+escalate_service_receipt() {
+  local state=$1 buf=$2 id binding journal receipt rows n delivery run result
+  id=$(sed -n '2s/^id=//p' "$buf.frozen")
+  [[ "$id" =~ ^fm-digest-[0-9-]+$ ]] || return 1
+  [ -n "${FM_AFK_SERVICE_RUN:-}" ] || return 1
+  binding=$(jq -cer --arg episode "$FM_AFK_SERVICE_RUN" '
+    select(.episode == $episode) | .thread' "$buf.frozen-service") || return 1
+  journal=$(jq -cSe 'del(.phase,.attempts,.stopOwner,.credentialFingerprint,.effectiveInstance)' "$buf.frozen-service") || return 1
+  [ "$binding" = "$FM_SUPERVISOR_TARGET" ] &&
+    [ "$journal" = "$FM_AFK_SERVICE_BINDING" ] || return 1
+  receipt="$state/t3code-sends/$id.accepted"
+  jq -e --arg id "$id" --arg thread "$binding" '
+    .ok == true and .clientRequestId == $id and .threadId == $thread
+    and (.messageId | type == "string" and length > 0)
+    and (.runId | type == "string" and length > 0)' "$receipt" >/dev/null 2>&1 || return 1
+  delivery=$(jq -er .delivery "$receipt") || return 1
+  case "$delivery" in
+    started) ;;
+    queued)
+      fm_afk_service_verify_binding &&
+        [ "$(jq -er '.effectiveInstance // .instance' "$buf.frozen-service")" = "$FM_AFK_SERVICE_INSTANCE" ] || return 1
+      run=$(jq -er .runId "$receipt") || return 1
+      result=$(fm_backend_t3code_mcp wait --thread "$binding" --run "$run" --timeout-ms 1000) || return 1
+      jq -e --arg run "$run" --arg thread "$binding" '
+        .ok == true and .threadId == $thread and .runId == $run and .status == "completed" and .timedOut != true
+      ' <<< "$result" >/dev/null || return 1 ;;
+    *) return 1 ;;
+  esac
+  n=$(( $(wc -l < "$buf.frozen") - 2 ))
+  [ "$n" -gt 0 ] && [ "$(head -n 1 "$buf.frozen")" = "since=$(cat "$buf.since")" ] &&
+    head -n "$n" "$buf" | cmp -s - <(tail -n +3 "$buf.frozen") || return 1
+  rows=$(mktemp "$buf.remaining.XXXXXX") || return 1
+  if ! unknown_wake_acknowledge_flushed "$state" <(tail -n +3 "$buf.frozen") ||
+    ! tail -n +"$((n + 1))" "$buf" > "$rows" || ! mv -f "$rows" "$buf"; then
+    rm -f "$rows"
+    return 1
+  fi
+  if [ -s "$buf" ]; then mv -f "$buf.next-since" "$buf.since" 2>/dev/null || _now > "$buf.since"; else rm -f "$buf.since"; fi
+  rm -f "$buf.frozen" "$buf.frozen-msg" "$buf.frozen-service" "$buf.next-since" "$state/.subsuper-inject-wedged"
 }
 
 # --- backend-independent active wedge alert ---------------------------------
@@ -2085,6 +2162,9 @@ trim_log() {
 # classifiers above are sourceable for unit tests (tests/fm-daemon.test.sh).
 # ============================================================================
 
+# shellcheck source=bin/fm-afk-service-lib.sh
+. "$FM_DAEMON_DIR/fm-afk-service-lib.sh"
+
 fm_super_main() {
   local STATE
   STATE="$(_state_root)"
@@ -2116,6 +2196,12 @@ fm_super_main() {
       echo "error: another fm-supervise-daemon is already running (lock $LOCK held)" >&2
     fi
     exit 1
+  fi
+  if ! fm_afk_service_paths ||
+    { [ -e "$FM_AFK_SERVICE_RECORD" ] && ! fm_afk_service_admit "${FM_AFK_SERVICE_RUN:-}"; } ||
+    { [ -n "${FM_AFK_SERVICE_RUN:-}" ] && [ ! -e "$FM_AFK_SERVICE_RECORD" ]; }; then
+    fm_lock_release "$LOCK"
+    return 1
   fi
   echo "$$" > "$PIDFILE"
   # The recorded identity is what proves this daemon still owns supervision after
@@ -2217,11 +2303,25 @@ fm_super_main() {
   migrate_watcher_pause_markers "$STATE"
 
   # --- shutdown: flush buffered escalations, reap child, release lock -------
-  local WATCHER_PID="" CUR_TMP=""
+  local WATCHER_PID="" CUR_TMP="" BACKOFF_PID=""
+  pause_daemon() {
+    if [ -z "${FM_AFK_SERVICE_RUN:-}" ]; then
+      sleep "$1"
+      return
+    fi
+    sleep "$1" &
+    BACKOFF_PID=$!
+    wait "$BACKOFF_PID"
+    BACKOFF_PID=""
+  }
   cleanup() {
     trap - TERM INT
+    if [ -n "$BACKOFF_PID" ]; then
+      kill "$BACKOFF_PID" 2>/dev/null || true
+      wait "$BACKOFF_PID" 2>/dev/null || true
+    fi
     wedge_alarm_stop_active_notifier
-    escalate_flush "$STATE" 2>/dev/null || true
+    FM_AFK_SERVICE_FINAL_FLUSH=1 escalate_flush "$STATE" 2>/dev/null || true
     if [ -n "${WATCHER_PID:-}" ]; then
       kill "$WATCHER_PID" 2>/dev/null || true
       wait "$WATCHER_PID" 2>/dev/null || true
@@ -2235,6 +2335,33 @@ fm_super_main() {
     exit 0
   }
   trap cleanup TERM INT
+
+  if [ -n "${FM_AFK_SERVICE_RUN:-}" ]; then
+    local ready identity started FM_AFK_SERVICE_BINDING
+    if ! FM_AFK_SERVICE_BINDING=$(fm_afk_service_binding) ||
+      ! identity=$(fm_pid_identity "$$") || ! started=$(fm_pid_start_time "$$") ||
+      ! ready=$(jq -cn --argjson pid "$$" --arg identity "$identity" --arg started "$started" \
+        --arg episode "$FM_AFK_SERVICE_RUN" '{$pid,$identity,$started,$episode}') ||
+      ! fm_afk_service_write "$FM_AFK_SERVICE_READY" "$ready"; then
+      cleanup
+    fi
+  fi
+
+  if [ -n "${FM_AFK_EXTERNAL_LAUNCHER_PID:-}" ]; then
+    # The operator's launcher serializes startup with stop. Release its lock
+    # only when this daemon owns its lock and can handle SIGTERM.
+    # shellcheck disable=SC2016 # Positional parameters belong to the child shell.
+    if [ "$FM_AFK_EXTERNAL_LAUNCHER_PID" != "$PPID" ] || ! FM_STATE_OVERRIDE="$STATE" bash -c '
+      . "$1"
+      fm_afk_launch_lock_owned "$2" && fm_afk_launch_lock_release "$2"
+    ' _ "$FM_DAEMON_DIR/fm-afk-start.sh" "$PPID"; then
+      echo "error: could not complete the external daemon launch handoff" >&2
+      fm_lock_release "$LOCK" 2>/dev/null || true
+      rm -f "$PIDFILE" 2>/dev/null || true
+      return 1
+    fi
+    unset FM_AFK_EXTERNAL_LAUNCHER_PID
+  fi
 
   # --- crash-loop guard -----------------------------------------------------
   local crash_times=() backoff_secs=$CRASH_NORMAL_SLEEP
@@ -2274,7 +2401,7 @@ fm_super_main() {
     if ! fm_backend_target_exists "$BACKEND" "$TARGET"; then
       log "warn: supervisor target '$TARGET' gone; backing off ${INJECT_FAIL_SLEEP}s, will retry"
       # Flush is pointless with no pane; preserve any buffered escalations.
-      sleep "$INJECT_FAIL_SLEEP"
+      pause_daemon "$INJECT_FAIL_SLEEP"
       continue
     fi
 
@@ -2295,7 +2422,7 @@ fm_super_main() {
           record_crash
           log "watcher exited rc=$rc reason='$reason'; restarting after ${backoff_secs}s"
           WATCHER_PID=""
-          sleep "$backoff_secs"
+          pause_daemon "$backoff_secs"
           continue
         fi
         # Non-wake stdout (e.g. a watcher singleton-collision "already running"
@@ -2305,7 +2432,7 @@ fm_super_main() {
         if ! is_wake_reason "$reason"; then
           log "watcher non-wake stdout, idling: $reason"
           WATCHER_PID=""
-          sleep "${HOUSEKEEPING_TICK:-$HOUSEKEEPING_TICK_DEFAULT}"
+          pause_daemon "${HOUSEKEEPING_TICK:-$HOUSEKEEPING_TICK_DEFAULT}"
           continue
         fi
         log "wake: $reason"

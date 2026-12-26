@@ -259,6 +259,7 @@ print_blockers() {  # <file>
 }
 
 clear_delivery_artifacts() {
+  [ ! -e "$STATE/.afk-service-handover" ] && [ ! -e "$STATE/.subsuper-escalations.frozen" ] || return 0
   rm -f \
     "$STATE/.subsuper-escalations" \
     "$STATE/.subsuper-escalations.since" \
@@ -295,7 +296,7 @@ catchup_summary() {
 
 return_guard() {
   local reasons
-  if [ -e "$STATE/.afk" ] || fm_afk_contract_present "$STATE"; then
+  if [ -e "$STATE/.afk-service" ] || [ -e "$STATE/.afk" ] || fm_afk_contract_present "$STATE"; then
     printf 'fm-afk-return: away mode is still active; run bin/fm-afk-return.sh before ordinary captain work\n' >&2
     return 3
   fi
@@ -566,6 +567,10 @@ render_return_brief() {  # <evidence-file> <blockers-file> <since-epoch> <drain-
   record=""
   MANDATE_COUNT=0
   [ -z "$since" ] || record=$("$CONTRACT" archived "$since" 2>/dev/null || true)
+  if [ -z "$record" ] && [ -e "$STATE/.afk-service" ]; then
+    record=$(fm_afk_contract_path "$STATE")
+    fm_afk_contract_validate "$record" || record=
+  fi
   if [ -n "$record" ]; then
     archive_dir=$(fm_afk_contract_archive_dir "$STATE")
     for superseded in "$archive_dir/$since-superseded-"*.afk-contract; do
@@ -700,11 +705,14 @@ EOF
 
 return_reconcile() {
   local evidence blockers drain_err drained drain_ok=1 wake_ack_line wake_ack_through wake_ack_generation wedge escalations lifecycle_ok=1 since contract_since superseded_record retained_record
-  local archived_contract tag kind text retained_live restored_epoch
+  local archived_contract tag kind text retained_live restored_epoch brief
   evidence=$(mktemp "$STATE/.afk-return-evidence.XXXXXX") || return 1
   blockers=$(mktemp "$STATE/.afk-return-blockers.XXXXXX") || { rm -f "$evidence"; return 1; }
   drain_err=$(mktemp "$STATE/.afk-return-drain.XXXXXX") || { rm -f "$evidence" "$blockers"; return 1; }
   preserve_evidence "$evidence"
+  if [ -e "$STATE/.afk-service" ]; then
+    remove_evidence lifecycle 'service handover failed; lifecycle state preserved for retry' "$evidence" || lifecycle_ok=0
+  fi
   since=$(gate_window_epoch)
   contract_since=$(gate_contract_epoch)
 
@@ -753,11 +761,23 @@ return_reconcile() {
 $(cat "$evidence")
 EOF
 
-  if [ -e "$STATE/.afk" ] || [ -e "$STATE/.afk-daemon-terminal" ] || fm_afk_contract_present "$STATE"; then
-    if ! "$SCRIPT_DIR/fm-afk-launch.sh" stop; then
+  if [ -e "$STATE/.afk-service" ] || [ -e "$STATE/.afk" ] || [ -e "$STATE/.afk-daemon-terminal" ] || fm_afk_contract_present "$STATE"; then
+    if "$SCRIPT_DIR/fm-afk-launch.sh" stop; then
+      remove_evidence lifecycle 'away-mode shutdown failed; lifecycle state preserved for retry' "$evidence" || lifecycle_ok=0
+    else
       lifecycle_ok=0
       append_evidence lifecycle 'away-mode shutdown failed; lifecycle state preserved for retry' "$evidence"
+      if [ -e "$STATE/.afk-service" ]; then
+        write_gate "$evidence" "$blockers" || return 1
+        print_evidence "$GATE" >&2
+        rm -f "$evidence" "$blockers" "$drain_err"
+        return 3
+      fi
     fi
+  fi
+
+  if [ -e "$STATE/.subsuper-escalations.frozen" ]; then
+    append_evidence escalation 'A previously submitted digest remains held for reconciliation with its original T3 thread.' "$evidence"
   fi
 
   if drained=$("$SCRIPT_DIR/fm-wake-drain.sh" 2> "$drain_err"); then
@@ -849,7 +869,19 @@ EOF
     append_evidence lifecycle "status file unreadable: $STATUS_SCAN_ERROR; catch-up stays gated" "$evidence"
     lifecycle_ok=0
   fi
-  render_return_brief "$evidence" "$blockers" "$since" "$drain_ok"
+  brief=$(mktemp "$STATE/.afk-return-brief.XXXXXX") || {
+    rm -f "$evidence" "$blockers" "$drain_err"
+    return 1
+  }
+  if ! render_return_brief "$evidence" "$blockers" "$since" "$drain_ok" > "$brief" ||
+    ! cat "$brief"; then
+    append_evidence lifecycle 'return brief publication failed; retry catch-up before ordinary work' "$evidence"
+    write_gate "$evidence" "$blockers" || { rm -f "$brief" "$evidence" "$blockers" "$drain_err"; return 1; }
+    rm -f "$brief" "$evidence" "$blockers" "$drain_err"
+    return 3
+  fi
+  rm -f "$brief"
+  remove_evidence lifecycle 'return brief publication failed; retry catch-up before ordinary work' "$evidence" || lifecycle_ok=0
   if [ "$HELD_READ_FAILED" -eq 1 ]; then
     append_evidence lifecycle "held set unreadable: $HELD_READ_PATH; catch-up stays gated" "$evidence"
     lifecycle_ok=0
@@ -881,6 +913,12 @@ EOF
     return 3
   fi
 
+  if [ -e "$STATE/.afk-service" ] && ! "$SCRIPT_DIR/fm-afk-launch.sh" handover-service; then
+    append_evidence lifecycle 'service handover failed; lifecycle state preserved for retry' "$evidence"
+    write_gate "$evidence" "$blockers"
+    rm -f "$evidence" "$blockers" "$drain_err"
+    return 3
+  fi
   rm -f "$GATE"
   clear_delivery_artifacts
   rm -f "$evidence" "$blockers" "$drain_err"

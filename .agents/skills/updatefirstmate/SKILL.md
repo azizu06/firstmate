@@ -38,6 +38,9 @@ This touches only the firstmate repo and its own worktrees, never anything under
 
 ## What it does
 
+For a home that runs T3, follow [T3 update, switch, and undo](../../../docs/t3code-backend.md#update-switch-and-undo) before running the updater, and repeat the read-only probe with the updated code before restarting or nudging secondmates.
+If the probe fails, stop before the remaining actions and report the refusal.
+
 1. **Run the updater:**
    ```sh
    bin/fm-update.sh

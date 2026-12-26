@@ -44,12 +44,13 @@ It never removes this skill's authority, and its `ambiguous`, `escalate`, and `e
 ## Declared account lists
 
 When the home declares `config/claude-accounts` or `config/codex-accounts`, each candidate on that runner is one candidate per declared account, and the spawn needs the chosen account as `--account <entry>`.
+The opt-in typed resolver does this expansion itself: its per-account candidate lines and the `--account` on its `clear` profile line are the result, so there is nothing further to measure or choose for it.
+Do the rest of this section when the resolver is off, returns anything but `clear`, or the home declares the shared-quota opt-out, which measures no account.
 Measure them with `bin/fm-claude-account-quota.sh [--model <model>]` or `bin/fm-codex-account-quota.sh [--model <model>]` instead of the default TOON's single `claude` or `codex` row, which reads only the ambient account; `bin/fm-account-quota-lib.sh` owns the per-account read and output.
 It prints data only, never a choice: each account's applicable scopes and any uncertainty it could not measure.
 Apply the three gates below to each account's rows, taking a projected runway's time from the row's own `usableRunwaySeconds`, rank the eligible ones by their limiting scope's `spendPriority` exactly as for profiles, and pass the chosen entry as `--account <entry>`.
 A genuine tie or no rankable account is the same terminal case as below: decide in the open from the rows or ask the captain, never by file order.
 Account for every declared account in the rationale, including unmeasured ones.
-A typed-resolver `clear` profile for a runner with a declared list still needs this step's `--account`.
 The account is chosen once, at intake: a relaunch keeps the recorded one, and only an explicit `--account` relaunch moves a task ([`docs/configuration.md`](../../../docs/configuration.md#several-claude-accounts-configclaude-accounts) owns the contract and its [Codex specifics](../../../docs/configuration.md#several-codex-accounts-configcodex-accounts)).
 
 ## Read the default TOON
@@ -86,7 +87,18 @@ You establish the remaining relations yourself, in the open, from the candidate'
 Confirm the catalog lists the candidate's model and record the provider family it reports.
 A model the catalog does not list is concrete contradictory evidence: block that candidate and quote the catalog result.
 Apply quota at the granularity the vendor actually supplies.
-A provider-level or `all_models`/`all_products` scope bounds every model you established in that family within the candidate's matched account, including one with no window of its own.
+A provider-level `all_models` or `all_products` scope bounds every model you established in that family within the candidate's matched account, including one with no window of its own.
+`bin/fm-quota-axi-lib.sh`'s single-provider table maps harness `devin` to quota-axi provider `devin`.
+Devin's `included_quota` scope is the included plan window, and it bounds only priced Devin lines.
+Use the [Devin reference](../harness-adapters/references/harness/devin.md) for the Free lines reported by `devin models list`.
+A Free line draws on no Devin window, so the typed resolver applies no row to it, and an exhausted `included_quota` never vetoes it.
+It stays eligible but unranked.
+A catalog line with a token price is pay-per-token, and on harness `devin` the typed resolver ranks it on `included_quota` but escalates instead of clearing when it wins.
+On any other harness, such as a Pi lane that declares `provider: devin`, the typed resolver applies no `included_quota` row, so the candidate stays eligible but unranked.
+Devin's separate `credits` balance is the overage purse that pays priced usage past a zeroed included window, and is never read as `included_quota` headroom.
+A priced Devin launch can spend `credits`, so it needs the captain's explicit approval before launch.
+A Claude or GPT model may use harness `devin` only when its native Claude or Codex quota is exhausted, and a Grok or Gemini model never falls back through harness `devin`; [Model and effort](../harness-adapters/references/common/model-and-effort.md) owns that rule.
+The frozen helper map has no Devin row, so `fm-quota-choose.sh` still refuses a `devin:` candidate.
 A named-model or named-product scope is an additional bound for that model alone.
 A scope the vendor reports outside those names, such as an Antigravity tier, bounds a candidate only when its profile declares that exact scope as `quota_scope`; never infer the tier from the model name.
 Match the candidate to its `quota[]` row by that established provider, its `accountKey` when the snapshot is schema 6 (a Pi lane's auth provider id such as `openai-codex-work`, or `codex-home` for native Codex including Pi's `codex-native/` adapter, then the `default` row, else unmeasured; never a row picked by position, never rows summed across accounts), and scope; a stale, auth-required, or unmeasurable scope is named in `attention[]` instead of a fabricated number.

@@ -25,6 +25,11 @@ its declared length yields no identity rather than a partial one. No
 pid, no verification, no output - exit 1.
 
 Usage: fm-procinfo.py <pid>
+       fm-procinfo.py --executable <pid>
+
+The separate executable query is for callers that must version the running
+binary rather than its argv[0]. It never substitutes that path for process
+identity in the default output.
 """
 import ctypes
 import ctypes.util
@@ -158,6 +163,24 @@ def _ps_visible(raw):
 
 
 def main():
+    if len(sys.argv) == 3 and sys.argv[1] == "--executable" and sys.argv[2].isdigit():
+        pid = int(sys.argv[2])
+        if pid < 1 or pid > 2147483647 or sys.platform != "darwin":
+            return 1
+        try:
+            resolver = ctypes.CDLL("libproc.dylib", use_errno=True).proc_pidpath
+            resolver.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+            resolver.restype = ctypes.c_int
+            buf = ctypes.create_string_buffer(4096)
+            if resolver(pid, buf, len(buf)) <= 0:
+                return 1
+            path = os.fsdecode(buf.value)
+        except (OSError, AttributeError, ValueError):
+            return 1
+        if not os.path.isabs(path) or "\n" in path:
+            return 1
+        print(path)
+        return 0
     if len(sys.argv) != 2 or not sys.argv[1].isdigit():
         print("usage: fm-procinfo.py <pid>", file=sys.stderr)
         return 2

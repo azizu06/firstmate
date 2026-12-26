@@ -8,17 +8,20 @@ Firstmate drives the server only through its Orchestrator V2 `/mcp` endpoint, si
 ## Setup
 
 Pick T3 Code when you already run the T3 Code app and want each task to be a visible T3 thread working in a Treehouse worktree, and each secondmate a visible T3 thread working in its own home.
-T3 Code runs only the `claude` and `codex` harnesses; every other harness, and a raw launch command, is refused at spawn.
+T3 Code runs `claude` and `codex` for workers and secondmates.
+It also runs `gemini` and `devin` for crewmates and scouts only, subject to the [environment limits](#per-directory-harness-environment).
+Spawn refuses other harnesses and raw launch commands.
 
 Prerequisites:
 
-- A running T3 Code server that passes the [capability gate](#capability-gate).
-  T3 stable 0.0.45 lacks the Orchestrator V2 thread tools, so it is refused; the verified version is recorded in [`verification/runtime-backends.md`](verification/runtime-backends.md#t3-code).
+- A running T3 Code 0.1.3 or later server that passes the [capability gate](#capability-gate).
+  Earlier servers lack one or more required tools, so the gate refuses them even if they support Orchestrator V2.
 - `node`, which the adapter uses to speak MCP, and `treehouse`.
 - For `codex` tasks, Codex trust for each project (the home, for a secondmate) in the Codex configuration T3's Codex provider instance runs with, by default the server user's `~/.codex/config.toml`: a `[projects."<main checkout>"]` table with `trust_level = "trusted"`.
   Codex applies a project's `.codex/config.toml`, which carries a Codex thread's [per-directory environment](#per-directory-harness-environment), only in a trusted project.
   Trusting a project's main checkout covers its Treehouse worktrees; trusting a parent directory does not.
-  A `codex` spawn warns, and still launches, when `${CODEX_HOME:-~/.codex}/config.toml` on the spawning host does not show that trust or cannot be read (reading it needs Python 3.11+ with `tomllib`); it cannot see a Codex configuration T3 keeps elsewhere.
+  A `codex` spawn refuses before any writes if it cannot confirm trust in `${CODEX_HOME:-~/.codex}/config.toml` on the spawning host. The check precedes watcher bookkeeping, locks, launch-brief publication, secondmate preparation, and T3 or Treehouse calls.
+  Reading this file requires Python 3.11+ with `tomllib`. If T3 uses a different Codex home, point `CODEX_HOME` at that configuration directory when spawning.
 - The universal harness and toolchain requirements in [`configuration.md`](configuration.md#toolchain).
 
 Run the server that hosts Firstmate workers with T3's product telemetry off, so worker turns are not counted:
@@ -54,7 +57,10 @@ Under T3's narrower modes Codex's sandbox blocks that write and Claude parks on 
 The credential is much narrower than T3's administrative bearer from `t3 auth session issue`, which this backend no longer uses; T3 accepts an `mcp-client` session only on `/mcp`.
 
 The credential, the server's origin, its environment id, and its version are written to the local, gitignored `config/t3code-token`, mode 0600.
-A missing credential refuses with an error that names the sign-in command; an expired, revoked, or incomplete one asks the captain to sign in again, an over-readable one asks for `chmod 600` or a fresh sign-in, and one that is not valid JSON names the parse error.
+A missing credential refusal names the sign-in command.
+An expired, revoked, or incomplete credential asks the captain to sign in again.
+A credential readable by others asks for `chmod 600` or a fresh sign-in.
+A malformed credential refusal reports the file path.
 A secondmate spawned on this backend gets `config/t3code-token` as a symlink to the primary's credential file, so its own daemon and crew use the same credential without a copy of the secret, and a fresh sign-in reaches them.
 Teardown removes that link, with the rest of the T3 environment the spawn wrote into the home, before a pooled home returns to the pool.
 
@@ -67,21 +73,61 @@ Revoke it with `t3 auth session revoke <id>` and delete `config/t3code-token` wh
 
 ### Provider instances and models
 
-`config/t3code-instances` maps a harness to a T3 provider instance id, one `harness=instanceId` line each; the defaults are `claude=claudeAgent` and `codex=codex`.
-Spawn resolves the selection against T3's own catalog (`orchestrator_capabilities`) before anything is leased: the instance must exist, be usable, and run the harness's driver (`claudeAgent` for claude, `codex` for codex), so a mapping onto another driver's instance is refused.
+`config/t3code-instances` maps a harness to a T3 provider instance id, one `harness=instanceId` line each.
+The defaults are `claude=claudeAgent`, `codex=codex`, `gemini=antigravity`, and `devin=acpRegistry_devin`.
+Spawn resolves the selection against T3's own catalog (`orchestrator_capabilities`) before anything is leased: the instance must exist, be usable, and run the harness's driver (`claudeAgent` for claude, `codex` for codex, `antigravity` for gemini, `acpRegistry` for devin), so a mapping onto another driver's instance is refused.
 The file is part of the primary's inherited local material, so every secondmate home receives the primary's mapping and its own T3 workers launch on the same provider instances; a home without the file falls back to those bare defaults, which need not name a configured account.
 A task's `--model` must be a model that instance lists in T3's catalog.
 `--model default` uses the T3 project's default model only when its instance matches `config/t3code-instances`; otherwise it refuses and asks for an explicit `--model`.
-`--effort` rides as the driver's reasoning option, `effort` for claude and `reasoningEffort` for codex, and must be one of the values the catalog lists for that model.
+`--effort` rides as the driver's reasoning option, `effort` for claude, `reasoningEffort` for codex, or `thought_level` for gemini and devin, and must be one of the values the catalog lists for that model.
 An effort replaces only that option: `--model default` keeps every other project default option, such as Codex's service tier or Claude's fast mode, while an explicit model sends only the effort.
-Every selected option is checked against the model's catalog descriptors.
+Every selected option, including a retained project default, must match a choice in the model's catalog.
 
 ### Capability gate
 
-Every call first runs `tools/list` and refuses unless T3 offers every tool in `REQUIRED_TOOLS` in `bin/fm-t3-mcp.mjs` (the thread, project, configuration, pending-request, and catalog tools) and `t3_environment_read`.
+Every call first runs `tools/list` and refuses unless T3 offers every tool in `REQUIRED_TOOLS` in `bin/fm-t3-mcp.mjs` (the thread, project, `t3_thread_configure`, action-based `t3_pending_request`, and catalog tools) and `t3_environment_read`.
 It then refuses unless `t3_environment_read` reports the environment id recorded at sign-in, so a different T3 server behind the same address is never driven with this credential.
 A refusal names the missing tool or both environment ids, and spawn, control, and teardown stop before their first mutation.
 This gate replaces the HTTP dispatch probe and version floor of the pre-V2 transport, which T3 0.0.46 removed.
+
+## Update, switch, and undo
+
+Use this procedure before a Firstmate update, T3 version change, or first switch to T3.
+Keep the active home, installed commands, and default `~/.t3` outside the rehearsal.
+
+1. Record the current Firstmate commit, exact T3 binary version and location, environment id, backend selection, and harness/model/effort combinations used for dispatch.
+   Keep the previous Firstmate checkout and T3 binary available until the candidate passes.
+2. Prepare separate Firstmate code, home, and config directories under a temporary root.
+   Use a disposable T3 environment with its own origin and base directory and a credential issued for that environment, or run the portable fake-server tests below.
+   Use the same provider instance mappings and dispatch choices in the disposable environment when testing a real candidate.
+3. Run `bin/fm-t3code-check.sh --help` for the read-only probe and run the probe for each dispatch choice before and after changing one component at a time.
+   Pass the scratch config directory explicitly and pass the scratch project's T3 id for a project default.
+   Require exit zero and compare the reported version, environment id, and resolved selection against the intended target.
+   A portable fixture verifies Firstmate behavior against the fixture catalog, so use a separately authorized scratch server to verify the actual candidate T3 build.
+4. Run the portable T3 adapter and transport tests from [Regression entry points](#regression-entry-points) and include `tests/fm-update.test.sh` for a Firstmate change.
+   On any failure, stop before applying the update or restarting mates and retain the refusal and previous version information.
+
+The probe checks the advertised tool names and exercises the catalog reads.
+The receipt reports the credential's recorded access mode.
+Verifying mutation permissions and launch behavior requires a separately authorized scratch task.
+
+### Switch rehearsal
+
+1. Keep the existing backend setting and use the per-task `--backend t3code` selector for a new scratch task only after the check passes and a launch is authorized.
+2. Verify that the scratch task records `backend=t3code` and its T3 thread id.
+   Existing tasks remain bound to the backend in their metadata.
+3. Undo selection for future tasks by dropping the per-task selector.
+   If rehearsing a persistent selection, save the scratch `config/backend` file before writing `t3code`, then restore its original bytes or remove the scratch file if it was originally absent.
+   Retire any created scratch task through its recorded backend before shutting down its scratch T3 server.
+
+### Version rollback
+
+1. Stop only the candidate scratch server and point the rehearsal back at the retained Firstmate checkout and T3 binary.
+2. Start the prior binary with its prior scratch base directory, or restore a consistent pre-upgrade snapshot into a fresh scratch directory before starting it.
+   A newer T3 server may migrate its data, so keep the old base directory separate from the candidate's writable copy.
+3. Re-run the probe and portable tests and compare the receipt with the baseline.
+   Firstmate self-update is fast-forward-only and has no automatic rollback.
+   If a live update was separately authorized and already applied, pause dispatch and restarts and have the operator choose a guarded recovery or forward fix before changing live files or moving any branch.
 
 ## Task shape and metadata
 
@@ -95,9 +141,13 @@ The normal isolation and unlanded-work refusal rules still apply.
 ## Per-directory harness environment
 
 T3 sets environment variables per provider instance, never per thread, so nothing can be typed into a pane before launch.
-Each harness reads its own configuration from the thread's working directory instead, and Firstmate writes the facts a pane would have exported into that directory before the launch turn.
+Gemini and Devin use the provider environment alone and rely on T3 thread status for supervision.
+Spawn warns that these workers receive no Firstmate task variables or Git hooks, including the AI-trailer strip.
+Firstmate refuses `forge=external` ships on these two harnesses because it cannot install the required push guard.
+
+For Claude and Codex, Firstmate writes the values a pane would have exported into the thread's working directory before the launch turn.
 For `claude` that is an `env` block in the directory's `.claude/settings.local.json`, merged alongside the busy hooks a worker already carries there; for `codex` it is a `.codex/config.toml` holding a `[shell_environment_policy]` `set` table.
-Codex applies that file only in a project it [trusts](#setup); in an untrusted project a Codex thread runs without any of these values, so its Git hook entry, and with it the AI-trailer strip and a `forge=external` ship's push guard, does not apply; Firstmate warns at spawn when it cannot confirm that trust, but never grants it.
+Firstmate requires confirmed [Codex project trust](#setup) before spawning because Codex applies this file only to trusted projects. That trust lets Codex load the task environment and the Git hook entry for AI-trailer stripping and the `forge=external` push guard.
 The Claude `env` block keeps entries Firstmate did not write, such as a secondmate home's own, and lists the keys Firstmate wrote in `FM_T3CODE_ENV_KEYS` so a respawn replaces exactly those; a symlinked `.claude/settings.local.json` is refused.
 The thread's `GIT_CONFIG_*` entries are Firstmate's own `core.hooksPath` hook entry only: inherited `GIT_CONFIG_*` values, or any other inherited environment value, are never written to these files, because they can carry credentials.
 That entry sets `GIT_CONFIG_COUNT=1` and index 0, so numbered `GIT_CONFIG_KEY_<n>`/`GIT_CONFIG_VALUE_<n>` entries in the T3 server's environment do not apply in the thread; with `config/keep-ai-trailers` no hook entry is written and they apply unchanged, except on a [`forge=external`](external-review-forge.md) ship, whose push guard always installs the hook entry.
@@ -110,7 +160,7 @@ For a tracked `.codex/config.toml`, Firstmate preserves the project bytes and ap
 Teardown restores the original bytes and prior Git flag before returning the slot; unexpected file or index edits refuse cleanup and retain the journal for recovery.
 The tracked path requires Python 3.11 or newer for TOML parsing; the script uses the first of `python3`, `python3.14`, `python3.13`, `python3.12`, or `python3.11` on `PATH` that imports `tomllib`, and refuses before any mutation when none does.
 Codex's [configuration layers](https://learn.chatgpt.com/docs/config-file/config-basic#configuration-precedence) provide no separate per-directory fragment for a thread launched at the repository root, and T3 cannot select a different CLI override or profile per thread.
-Every kind receives `GOTMPDIR`, `COMPACT_ADVISER_DISABLE=1`, and `FM_TASK_INBOX`, plus `LAVISH_AXI_HOST` when `config/lavish-axi-host` is set; ship and scout workers also receive `FM_TASK_ID`; `TRACEPARENT` rides only when trace context is on, and only once its `traceparent=` line is recorded.
+All Claude and Codex tasks receive `GOTMPDIR`, `COMPACT_ADVISER_DISABLE=1`, and `FM_TASK_INBOX`, plus `LAVISH_AXI_HOST` when `config/lavish-axi-host` is set; ship and scout workers also receive `FM_TASK_ID`; `TRACEPARENT` rides only when trace context is on, and only once its `traceparent=` line is recorded.
 A secondmate additionally receives the launch prefix every other backend types (`FM_ROOT_OVERRIDE`, `FM_STATE_OVERRIDE`, `FM_DATA_OVERRIDE`, `FM_PROJECTS_OVERRIDE`, and `FM_CONFIG_OVERRIDE` empty, `FM_PUBLIC_FOLLOWUP_PRIMARY_HOME`, `FM_HOME`, `FM_TRACE_CONTEXT`, `FM_SUPERVISION_MODEL`) plus `FM_SUPERVISOR_BACKEND=t3code` and its own thread id as `FM_SUPERVISOR_TARGET`, so its away daemon resolves its target exactly.
 A `claude` ship or scout worker also receives the task-worker channel statement that a pane launch appends to the system prompt, written as a `CLAUDE.local.md` in its worktree because T3 owns the system prompt; a secondmate does not, as on every backend.
 Without it a Claude worker can refuse the launch brief as prompt injection, which happened live.
@@ -121,7 +171,7 @@ A `claude` task checks the leased worktree and refuses a tracked, existing, or s
 ## Current lifecycle and safety
 
 Spawn matches the project (the home, for a secondmate) by real path against T3's live projects, creating one titled `fm-<directory name>` with `t3_project_create` when absent, and leases the worktree for a worker.
-It then launches an idle thread with `t3_thread_launch` (the workspace strategy and branch, `full-access` runtime mode, the model selection) and reads the thread and its `t3_thread_configuration` back; a thread T3 bound to another workspace, runtime mode, instance, model, or option value is archived and the spawn refuses.
+It then launches an idle thread with `t3_thread_launch` (the workspace strategy and branch, `full-access` runtime mode, the model selection) and reads the thread and its `t3_thread_configure` result back; a thread T3 bound to another workspace, runtime mode, instance, model, or option value is archived and the spawn refuses.
 It installs the harness hooks, records metadata, installs the [per-directory harness environment](#per-directory-harness-environment), and sends the encoded brief (the charter, for a secondmate) as the thread's first message with `t3_thread_send`.
 Exact call payloads are owned by `bin/fm-t3-mcp.mjs` and `bin/backends/t3code.sh`.
 
@@ -144,8 +194,7 @@ Escape and Ctrl-C are both a `t3_thread_interrupt`; Enter is a no-op and Ctrl-U 
 The control plane ([`agent-control.md`](agent-control.md)) reads the same status table.
 `interrupt` is a `t3_thread_interrupt` proven by the thread still reading alive afterwards.
 T3 stops its latest active run asynchronously and names it, so the `cancel=` verdict waits on exactly that run: `confirmed` when it reached a terminal status, `not-running` when there was no active run, else `unconfirmed`, even when a later queued run is already terminal or has started meanwhile.
-`exit` is refused before anything is sent: the V2 `/mcp` tools have no session stop, and an interrupt leaves the thread idle and alive, so no stop could be proven.
-`relaunch` is refused before anything is stopped: a T3 thread keeps its conversation, so a new turn continues the same agent, and a provider or model change through `t3_thread_configure` is a context handoff on that same thread rather than the fresh agent a relaunch promises.
+`exit` and `relaunch` use the [task recovery transaction](#task-recovery).
 
 The watcher and `fm-crew-state.sh` use the adapter's [thread status table](#restart-and-liveness-behavior) ahead of harness gates and hook records (source `t3code-native`), so a codex crew settles from T3's status even though codex has no verified hook writer.
 Native uncertainty stays unknown instead of falling through to a hook record or rendered fallback.
@@ -193,12 +242,42 @@ Thread persistence alone does not prove a live agent.
 - An archived thread whose run is still draining is not proven closed, so it reads `unknown unreadable` until the run ends.
 - An unreachable server, a refused gate, or a failed read reads `unknown unreadable`, which is never treated as proof that a replacement agent is safe.
 
-Inspect a failed worker's thread error before sending a new turn through its normal steer path.
-A new turn continues the same driver and transcript; `fm-control.sh relaunch` remains refused.
+Inspect a failed worker's thread error before deciding whether to continue or replace its [task binding](#task-recovery).
 Automatic secondmate recovery treats a failed run the same way: the thread is still readable, so recovery resumes it in place with one recovery turn instead of archiving it and launching a second thread, and the relaunch ledger bounds repeats.
 That turn tells the secondmate to re-read its `AGENTS.md` and config first, and startup still delivers its queued config re-read retries, because a resumed conversation does not re-read on its own the way a fresh launch does.
 A secondmate thread that reads missing is closed again through the idempotent archive before a replacement thread is launched, and when that close cannot be proven the thread and its record stay as recorded and nothing is spawned; other backends keep their existing best-effort close ([`bin/fm-secondmate-liveness-lib.sh`](../bin/fm-secondmate-liveness-lib.sh)).
 Teardown still requires a proven archive before returning the worktree.
+
+## Task recovery
+
+Run `bin/fm-control.sh <id> inspect` for the read-only binding and transaction verdict.
+The control path verifies the recorded T3 project, physical worktree, branch, and exact Treehouse lease holder before acting.
+For a Claude or Codex scout or ship, `exit` interrupts the observed run when necessary, verifies its terminal state, archives the thread, and waits for worktree processes to detach.
+It leaves the task record, transcript, backlog and lease available.
+`relaunch --note-file <file>` uses the same transaction and launches an idle replacement on the retained lease with the recorded model, options, and supported modes.
+Put checked progress, completed or unresolved external effects, and the exact authorized remaining work in the note.
+The replacement inherits the existing worktree environment and receives the original brief as historical context followed by that note.
+The canonical task record advances only after exact idle-thread readback, then Firstmate sends the handoff.
+Task completion still requires the normal checked result and parent channel.
+
+For bounded automatic recovery, put a JSON policy in `config/t3-recovery/<id>.json` for an exact failed scout run.
+Set `run` to the inspected run ID and set `replaySafe` and `goalClear` to true only after verifying read-only or local replay-safe scope and no active native goal.
+Use `action` equal to `continue` for one continuation on the existing thread, or run `bin/fm-control.sh <id> recover` to apply the same policy manually.
+For a completed run, verify the missing parent report and use `action: "report"` and `reportMissing: true` with the exact run ID, then run `recover` manually.
+This sends a report-only request for an already checked outcome.
+A recorded result, open decision, or declared wait holds recovery.
+Quota switching additionally requires `config/t3-recovery-switch`, `action: "switch"`, `eligible: true`, `quota: "included"`, a fresh `expiresAt` in epoch milliseconds, and `selection` with exact `instanceId`, `model`, and optional `options`.
+The caller must verify eligible quota, account, capabilities, and cost before writing the policy.
+Automatic replacement additionally requires `config/t3-recovery-replace`, `action: "replace"`, `continuationUnavailable: true` based on a definitive refusal, and a nonempty `checkpoint` with the same evidence as a manual note.
+Recovery spends at most one automatic attempt per task record.
+
+Use `inspect` when any operation returns a held outcome.
+The private `state/<id>.t3-recovery.json` journal records intent before mutation, retains accepted IDs, and keeps the original binding and exact payload digest.
+Retry the same control verb to reconcile an interrupted transaction.
+A lost launch reply without a correlated thread ID stays held for operator reconciliation.
+A missing handoff marker never authorizes a resend.
+A held task keeps its lease until the transaction is reconciled.
+The existing Second Mate liveness path remains separate from this task recovery path.
 
 ## Push events and polling fallback
 
@@ -211,8 +290,10 @@ The poll loop, its wedge timer, and the `FM_BUSY_TURN_MAX_SECS` bound on a runni
 Secondmate threads stay off the splice, as on Herdr.
 In a home that also records Herdr or Rex workers, that backend keeps the push wait and the T3 workers stay on the poll loop, so adding a T3 task never slows Herdr or Rex escalation.
 
-Read and answer a worker's pending questions with [`bin/fm-t3-answer.sh`](../bin/fm-t3-answer.sh), which uses T3's `t3_pending_request_*` tools.
-Those tools list and answer questions only; a permission approval is visible through `t3_thread_read`'s activity view as an `approval_request` item, which is how the wake identifies it, but no `/mcp` tool answers it, so it is surfaced as a count and answered only in T3 Code itself.
+Read and answer a worker's pending questions with [`bin/fm-t3-answer.sh`](../bin/fm-t3-answer.sh).
+The `list`, `read`, and `respond` actions of T3's `t3_pending_request` tool handle questions only.
+The wake identifies permission approvals through `approval_request` items in the `t3_thread_read` activity view and reports a count.
+Only T3 Code itself can answer those approvals.
 
 <a id="away-mode"></a>
 
@@ -234,8 +315,53 @@ Confirmed busy activity, a missing thread, or an idle verdict after the unknown 
 Declared external-wait rechecks also survive native uncertainty; the worker's declaration still controls their cadence.
 `stale_window_is_busy` and `housekeeping` in `bin/fm-supervise-daemon.sh` own stale tracking; `fm_afk_clear_stale_artifacts` in `bin/fm-afk-start.sh` and the launcher in `bin/fm-afk-launch.sh` own queue discard and startup rollback.
 `tests/fm-backend-t3code.test.sh` covers retention, deduplication, and re-arming across native restart.
-Only `bin/fm-afk-launch.sh start-native` launches the daemon here, as the captain's own tracked background job; `start` refuses because T3 hosts no terminal to create.
+T3 supervision can use a harness-tracked native job, an enrolled host service, or the operator-owned foreground entry for an unenrolled Codex home.
+Have the Codex primary write the posture record and prepare the external launch during its active turn so Firstmate can discover its thread.
+If discovery cannot resolve a unique active thread, supply the explicit supervisor backend and thread id during preparation.
+Run the printed command in the operator terminal and keep it open.
+Startup uses the recorded thread and harness even after the primary goes idle, ignoring supervisor overrides from the operator terminal.
+Keep the ordinary supervision protocol running until the daemon is live, since preparation can set the away flag before startup.
+The same external entry applies to `/quiet` when it requires a daemon.
+The normal return flow or `/quiet off` stops the foreground daemon.
+See `bin/fm-afk-launch.sh --help` for the launcher commands.
 A secondmate spawned on this backend carries its supervisor identity in its environment, so its own daemon needs no discovery.
+
+### Host-managed away service
+
+The deployment owner provisions a supervisor adapter and writes `config/t3-away-service.json`.
+The opt-in uses the home’s canonical physical `state/` and the configured `t3code-token` credential reference.
+An existing Firstmate supervision host remains the owner of its home.
+
+| Enrollment key | Value |
+| --- | --- |
+| `version`, `backend` | `1`, `t3code` |
+| `driver`, `unit` | Absolute executable path and exact service unit |
+| `environment`, `project`, `thread`, `instance` | Verified T3 environment, project, thread, and Codex provider instance IDs |
+| `cwd`, `logicalId`, `generation` | Absolute workspace path, durable role or task ID, and positive binding generation |
+
+The adapter receives `start|status|stop UNIT HOME EPISODE`.
+`start` receives the foreground command as additional arguments and returns after handing it to the service manager.
+`status` returns one JSON object with `unit`, `home`, `episode`, `state`, `restart`, `pid`, and `identity`.
+Report `state: "running"` only for the exact managed process, with its numeric PID and Firstmate's `fm_pid_identity` value.
+Report `state: "stopped"` and null PID and identity only after proving the exact unit is absent or stopped and no pending launch remains.
+Report `restart: "disarmed"` only when the service manager cannot automatically restart the process.
+`stop` receives the expected PID and identity and must recheck them before terminating the exact instance.
+Adapter errors, ambiguous status, and unsolicited restart policies keep return gated.
+
+1. Record away or quiet with `bin/fm-afk-launch.sh enter`, then run `bin/fm-afk-launch.sh start-service`.
+2. Confirm `bin/fm-afk-launch.sh status-service` reports the verified binding and a ready episode.
+   Its top-level `instance` is the verified active provider.
+   A repeat start refreshes the same service when healthy and can restart a proved-exited service within three starts per episode.
+   A T3 outage or binding drift holds delivery and keeps the same episode and queued items.
+   For provider changes on a shared role, see [T3 lasting-role plan failover](configuration.md#t3-lasting-role-plan-failover).
+3. Run `bin/fm-afk-return.sh begin` for return or quiet off.
+   A failed stop keeps the away flag and return gate.
+   Retry with `bin/fm-afk-return.sh check` once the exact process is gone and restart disarm is proved.
+   Return archives the episode and the proved-unsent queue after presenting it in the catch-up brief.
+4. When the brief reports a held digest, reconcile the exact original destination and request ID from the frozen journal and the accepted receipt if available.
+   Use the frozen journal’s `effectiveInstance` when present.
+   Keep the frozen bytes, rows and handover marker until the operator has positive delivery or non-delivery evidence.
+   Start a new service episode only after reconciling that handover.
 
 ## Switching back to Herdr
 
@@ -259,20 +385,19 @@ If a task's thread no longer reads back, release the task by hand:
 
 ## Active limits
 
-- T3 Code remains experimental and runs only `claude` and `codex`.
+- T3 Code remains experimental and supports `gemini` and `devin` only for scouts and ships that do not require the external-review push guard.
 - T3 starts the agent at `full-access` with its provider instance's account and environment, so a spawn refuses `config/claude-permission-mode=auto` for `claude`, `config/codex-approval-mode=approve-for-me` or `config/codex-permission-mode=restricted` for `codex`, `config/launch-env-allowlist`, a worker account pin, and a raw launch command; select the account through `config/t3code-instances` instead.
 - T3 owns the Claude provider command, so Firstmate cannot add its command-line prompt-suggestion, feedback-draft, or attribution controls; configure equivalent provider-instance settings in T3 when those policies are required.
-  Unless `config/keep-ai-trailers` is present, the per-worktree environment selects Firstmate's Git commit hook to strip known AI trailers, including on T3 workers.
+  Unless `config/keep-ai-trailers` is present, the per-worktree environment selects Firstmate's Git commit hook to strip known AI trailers on Claude and Codex workers.
 - T3 also owns the Codex provider command, so Firstmate cannot apply the pane-backed worker's hook-disable or turn-end notify options.
   Firstmate's pane-backed hook-trust workaround therefore does not apply; supervision uses T3's [thread status table](#restart-and-liveness-behavior).
-- `fm-control.sh exit` is refused because the V2 `/mcp` tools have no session stop, and `relaunch` is refused because a thread keeps its conversation, so no fresh agent can replace it.
 - The WebSocket event stream is not available to an `mcp-client` credential; the [run wait](#push-events-and-polling-fallback) stands in for it.
 - A permission approval cannot be answered through `/mcp`; it waits for T3 Code itself.
 - Request-id deduplication holds within one T3 auth session only: every sign-in starts a new session, so resending an unconfirmed send, or retrying a frozen away-mode digest, after the captain signs in again can deliver it twice; verify such a message in T3 Code first.
 - A tracked `.codex/config.toml` that already defines `[shell_environment_policy]` is refused by file and table name before a slot is leased.
 - While a tracked Codex overlay is installed, do not edit that file or clear its `skip-worktree` flag; configuration changes require cleanup first.
 - Shell typing and Ctrl-U are unsupported; runtime Escape and Ctrl-C still interrupt the turn.
-- A Codex supervisor has no away mode on this backend because it has no tracked background tool for `start-native`, and T3 has no terminal for `start` to create.
+- See [Away-mode supervisor support](#away-mode-supervisor-support) for Codex launch requirements.
 - T3 checkpoints each turn as hidden refs under `refs/t3/orchestration-v2/checkpoints/` in the project clone; they are never pushed and do not affect the landed-work test.
 
 ## Regression entry points
