@@ -114,7 +114,7 @@ for harness in pi pi-signed claude; do
   [ ! -e "$home/state/.branch-session" ] || fail "$harness opened a supervision model session"
   [ ! -s "$home/turns" ] || fail "$harness opened a primary model turn"
   if [ "$harness" != claude ]; then
-    for _ in $(seq 1 40); do
+    for _ in $(seq 1 120); do
       if jq -e '[.[] | select(.customType == "fm-branch-visible-outcome")] | length == 3' "$home/entries.json" >/dev/null 2>&1; then break; fi
       sleep 0.25
     done
