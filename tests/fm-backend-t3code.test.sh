@@ -319,6 +319,71 @@ test_capability_gate_refuses_control() {
   pass "fm_backend_t3code_runtime_check: the tools/list gate and environment pin refuse control and teardown without a mutation"
 }
 
+test_update_check_is_read_only() {
+  local out check="$ROOT/bin/fm-t3code-check.sh"
+  t3_case update-check idle
+  printf 'claude=claudeAgent\n' > "$CONFIG/t3code-instances"
+  cp "$CONFIG/t3code-token" "$CASE_DIR/token.before"
+  cp "$CONFIG/t3code-instances" "$CASE_DIR/instances.before"
+
+  out=$(FM_CONFIG_OVERRIDE="$CONFIG" bash "$check" 2>&1) && fail "the check must require an explicit config directory"
+  assert_contains "$out" "Usage:" "missing arguments should show usage"
+  out=$(bash "$check" "$CONFIG" claude default low 2>&1) && fail "a default model needs a project id"
+  assert_contains "$out" "requires a T3 project id" "the default should name its missing project input"
+  [ ! -s "$LOG" ] || fail "the check must ignore the ambient config directory"
+  out=$(bash "$check" "$CONFIG" claude default low proj-1 2>&1) || fail "the check should pass for a valid project default: $out"
+  assert_contains "$out" "0.0.46-nightly.fake" "the check should report the connected T3 version"
+  assert_contains "$out" "env-fake-1" "the check should report the environment"
+  assert_contains "$out" "claude-sonnet-5" "the check should report the resolved model"
+  assert_not_contains "$out" "tok-test-" "the check should withhold the token"
+  cmp -s "$CONFIG/t3code-token" "$CASE_DIR/token.before" || fail "the check changed the credential"
+  cmp -s "$CONFIG/t3code-instances" "$CASE_DIR/instances.before" || fail "the check changed the instance mapping"
+  [ ! -e "$CONFIG/backend" ] || fail "the check wrote a backend selection"
+  node -e '
+const log = require("fs").readFileSync(process.argv[1], "utf8").trim().split("\n").map(line => JSON.parse(line));
+const tools = new Set(log.map(entry => entry.tool).filter(Boolean));
+const expected = ["t3_environment_read", "orchestrator_capabilities", "t3_project_list"];
+process.exit(tools.size === expected.length && expected.every(tool => tools.has(tool)) ? 0 : 1);
+' "$LOG" || fail "the check must issue only the expected read-only tool calls"
+  t3_world_set 'w.serverVersion = "0.1.4-candidate.fake"'
+  out=$(bash "$check" "$CONFIG" codex gpt-5.6-sol xhigh 2>&1) || fail "an explicit model should pass against the candidate without a project: $out"
+  assert_contains "$out" "0.1.4-candidate.fake" "the check should report the post-upgrade version"
+  assert_contains "$out" "gpt-5.6-sol" "the candidate should still resolve the Codex model"
+  t3_world_set 'delete w.serverVersion'
+  out=$(bash "$check" "$CONFIG" claude default low proj-1 2>&1) || fail "the previous version should still pass after undo: $out"
+  assert_contains "$out" "0.0.46-nightly.fake" "the check should report the baseline version again after undo"
+  pass "T3 update check reports the resolved selection without changing local files or server state"
+}
+
+test_update_check_refuses_broken_config_or_server() {
+  local out check="$ROOT/bin/fm-t3code-check.sh"
+  t3_case update-refusal idle
+  mkdir "$CASE_DIR/empty"
+  out=$(bash "$check" "$CASE_DIR/empty" claude default low proj-1 2>&1) && fail "a missing credential must be refused"
+  assert_contains "$out" "no T3 credential" "the check should name the missing credential"
+  [ ! -s "$LOG" ] || fail "the check must fail before sending a request without a credential"
+  t3_world_set 'w.revoked = true'
+  out=$(bash "$check" "$CONFIG" claude default low proj-1 2>&1) && fail "a revoked credential must be refused"
+  assert_contains "$out" "401" "the check should report failed authentication"
+  t3_world_set 'w.revoked = false; w.tools = ["t3_environment_read"]'
+  out=$(bash "$check" "$CONFIG" claude default low proj-1 2>&1) && fail "a missing T3 tool must be refused"
+  assert_contains "$out" "lacks t3_thread_launch" "the check should name the missing tool"
+  t3_world_set 'delete w.tools'
+  cp "$CONFIG/t3code-token" "$CASE_DIR/token.before"
+  sed 's/"access":"full-access"/"access":"auto-accept-edits"/' "$CASE_DIR/token.before" > "$CONFIG/t3code-token"
+  out=$(bash "$check" "$CONFIG" claude default low proj-1 2>&1) && fail "a credential recorded with narrower access must be refused"
+  assert_contains "$out" "credential must record full-access" "the check should name the required access mode"
+  cp "$CASE_DIR/token.before" "$CONFIG/t3code-token"
+  printf 'claude=codex\n' > "$CONFIG/t3code-instances"
+  out=$(bash "$check" "$CONFIG" claude default low proj-1 2>&1) && fail "a wrong driver mapping must be refused"
+  assert_contains "$out" "runs the codex driver" "the check should validate the configured provider instance"
+  printf 'claude=claudeAgent\n' > "$CONFIG/t3code-instances"
+  out=$(bash "$check" "$CONFIG" claude model-removed low 2>&1) && fail "a missing model must be refused"
+  assert_contains "$out" "does not list model 'model-removed'" "the check should name the model missing from the catalog"
+  assert_equals "" "$(t3_fake_mutations)" "a refused check must make no T3 mutation"
+  pass "T3 update check refuses missing or revoked credentials, missing tools, wrong drivers, and missing models"
+}
+
 test_project_ensure_matches_realpath_or_creates() {
   local out id create
   t3_case project-ensure
@@ -477,6 +542,9 @@ test_explicit_t3_selection_and_precedence() {
   done
   printf 'zellij\n' > "$CONFIG/backend"
   [ "$(detect '' 2>/dev/null)" = zellij ] || fail 'explicit config/backend must win'
+  [ "$(detect 'FM_BACKEND=t3code' 2>/dev/null)" = t3code ] || fail 'a one-launch T3 override must win over the saved backend'
+  [ "$(detect '' 2>/dev/null)" = zellij ] || fail 'dropping the override must restore the saved backend'
+  [ ! -s "$LOG" ] || fail 'selecting or undoing a T3 override must make no T3 request'
   rm "$CONFIG/backend"
   rm "$CONFIG/t3code-token"
   : > "$LOG"
@@ -2424,8 +2492,8 @@ test_answer_script_reads_and_answers_questions() {
   assert_contains "$out" "Ship it?" "the question's content is listed"
   out=$(run_answer "$id" req-q1 '{"q1":"yes"}'); rc=$?
   expect_code 0 "$rc" "answering: $out"
-  [ "$(t3_fake_calls t3_pending_request_respond | tail -1)" = "{\"threadId\":\"$thread\",\"requestId\":\"req-q1\",\"answers\":{\"q1\":\"yes\"}}" ] \
-    || fail "the answer must reach t3_pending_request_respond, got '$(t3_fake_calls t3_pending_request_respond)'"
+  [ "$(t3_fake_calls t3_pending_request | tail -1)" = "{\"action\":\"respond\",\"threadId\":\"$thread\",\"requestId\":\"req-q1\",\"answers\":{\"q1\":\"yes\"}}" ] \
+    || fail "the answer must reach t3_pending_request respond, got '$(t3_fake_calls t3_pending_request)'"
   fm_write_meta "$CTRL_STATE/tmuxtask.meta" "window=s:w" "kind=ship"
   out=$(run_answer tmuxtask); rc=$?
   expect_code 1 "$rc" "a non-T3 task has no pending requests to answer"
@@ -2750,6 +2818,8 @@ test_t3_stale_watcher running surface codex '' hung
 test_missing_credential_names_signin
 test_revoked_credential_names_signin
 test_capability_gate_refuses_control
+test_update_check_is_read_only
+test_update_check_refuses_broken_config_or_server
 test_project_ensure_matches_realpath_or_creates
 test_model_selection_table
 test_thread_create_and_turn_start_payloads

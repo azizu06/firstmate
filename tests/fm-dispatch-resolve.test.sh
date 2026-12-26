@@ -181,6 +181,17 @@ if [ -n "${FAKE_CANARY_FILE:-}" ] && env | grep -qF -- "$(cat "$FAKE_CANARY_FILE
   printf 'quota-axi:canary-in-env\n' >> "${CHILD_ENV_LOG:?}"
 fi
 printf '%s\n' "$*" >> "${QUOTA_AXI_CALLS:?}"
+# A per-account read (bin/fm-account-quota-lib.sh) answers from the selected
+# root's own quota.json, the way the real --profile-only read answers from that
+# root's credential file; a root with no file cannot be read.
+case "$*" in
+  *--profile-only*)
+    case "$*" in *"--provider codex"*) root=${CODEX_HOME:-} ;; *) root=${CLAUDE_CONFIG_DIR:-} ;; esac
+    printf '%s %s\n' "$root" "$*" >> "${QUOTA_AXI_ROOT_CALLS:?}"
+    [ -f "$root/quota.json" ] || exit 1
+    cat "$root/quota.json"
+    exit 0 ;;
+esac
 [ "${FAKE_QUOTA_FAIL:-0}" = 1 ] && exit 1
 [ "${1:-}" = --json ] || exit 2
 cat "${QUOTA_AXI_FIXTURE:?}"
@@ -240,7 +251,7 @@ SH
 chmod +x "$FAKEBIN/uname"
 
 RESPONSE="$TMP_ROOT/response.json"
-export FAKE_CURL_LOG="$LOG" FAKE_CURL_RESPONSE="$RESPONSE" QUOTA_AXI_CALLS="$LOG/quota-axi.calls" QUOTA_AXI_FIXTURE="$QUOTA" CHILD_ENV_LOG="$LOG/child-env" FAKE_SECURITY_LOG="$LOG/security.argv"
+export FAKE_CURL_LOG="$LOG" FAKE_CURL_RESPONSE="$RESPONSE" QUOTA_AXI_CALLS="$LOG/quota-axi.calls" QUOTA_AXI_ROOT_CALLS="$LOG/quota-axi.roots" QUOTA_AXI_FIXTURE="$QUOTA" CHILD_ENV_LOG="$LOG/child-env" FAKE_SECURITY_LOG="$LOG/security.argv"
 
 reset_log() {
   rm -rf "$LOG"
@@ -1974,10 +1985,11 @@ for bad in \
   expect_code 2 "$code" "malformed rules exit 2: ${bad#*|}"
   assert_contains "$err" "malformed rules file: $RULES - ${bad#*|}" "malformed rules are named: ${bad#*|}"
 done
-printf '%s\n' '{"rules":[{"when":"x","use":[{"harness":"opencode"},{"harness":"rovo"},{"harness":"codex"}]}],"default":[{"harness":"pi"},{"harness":"claude"}]}' > "$RULES"
+printf '%s\n' '{"rules":[{"when":"x","use":[{"harness":"opencode"},{"harness":"devin","model":"swe-2-medium"},{"harness":"rovo"},{"harness":"codex"}]}],"default":[{"harness":"pi"},{"harness":"claude"}]}' > "$RULES"
 TYPESAFE_API_KEY=$KEY run code out err "$BRIEF"
 expect_code 2 "$code" "multiple provider-less profiles exit 2"
 assert_contains "$err" "malformed rules file: $RULES - use profiles whose harness lacks one authoritative provider family require provider: opencode; use profiles whose harness lacks one authoritative provider family require provider: rovo; default profiles whose harness lacks one authoritative provider family require provider: pi" "all provider-less profiles are reported together across use and default"
+assert_not_contains "$err" 'provider: devin' "a provider-less devin profile uses the single-provider map"
 [ "$(printf '%s\n' "$err" | wc -l | tr -d ' ')" -eq 1 ] || fail "provider errors must use one diagnostic"
 assert_absent "$LOG/argv" "configuration errors never reach the network"
 cp "$BASE_RULES" "$RULES"
@@ -2076,5 +2088,303 @@ assert_not_contains "$out" 'quota ranking off' "shared_quota false prints no opt
 assert_contains "$out" 'spendPriority=' "shared_quota false prints quota evidence"
 pass "shared_quota false keeps the unchanged quota-ranked behavior"
 cp "$BASE_RULES" "$RULES"
+
+# --- declared account lists: each declared account is its own candidate --------
+# With config/claude-accounts or config/codex-accounts, the ambient quota row
+# describes only one account, so a runner's profile expands into one candidate
+# per declared entry, each bound to that entry's own --profile-only reading, and
+# a clear result names the entry as --account.
+ACCT_ROOT="$TMP_ROOT/acct"
+ACCT_HOME="$ACCT_ROOT/home"
+SECOND_CLAUDE="$ACCT_ROOT/claude-second"
+SECOND_CODEX="$ACCT_ROOT/codex-second"
+ACCT_RULES="$TMP_ROOT/acct-rules.json"
+ACCT_QUOTA="$TMP_ROOT/acct-quota.json"
+mkdir -p "$ACCT_HOME/.claude" "$ACCT_HOME/.codex" "$SECOND_CLAUDE" "$SECOND_CODEX"
+# The incident: the ambient (ordinary) Claude account is nearly spent, the
+# second is nearly untouched, and Codex ranks below what the second would.
+jq '.rules[3].use = [
+      {harness:"claude",model:"sonnet",effort:"high",floor:{scope:"all_models",min_percent:25}},
+      {harness:"codex",model:"gpt-5.6-sol"}]' "$BASE_RULES" > "$ACCT_RULES"
+jq '(.providers[] | select(.provider == "claude").quotaSemantics.effectiveAvailability[0]) |=
+      (.effectivePercentRemaining = 3 | .selection.spendPriority = -2.1) |
+    (.providers[] | select(.provider == "codex").quotaSemantics.effectiveAvailability[0]) |=
+      (.effectivePercentRemaining = 40 | .selection.spendPriority = -0.85)' "$QUOTA" > "$ACCT_QUOTA"
+
+acct_quota() {  # <dir> <provider> <pct> <spendPriority> [runway] [fable-pct]
+  local dir=$1 provider=$2 pct=$3 sp=$4 runway=${5:-through_reset} fable=${6:-}
+  mkdir -p "$dir"
+  jq -n --arg provider "$provider" --argjson pct "$pct" --argjson sp "$sp" --arg runway "$runway" --arg fable "$fable" '{
+    schemaVersion: 5,
+    providers: [{provider: $provider, quotaSemantics: {status: "known", effectiveAvailability: ([
+      {scope: "all_models", status: "known", effectivePercentRemaining: $pct, runway: {status: $runway}, selection: {spendPriority: $sp}}
+    ] + (if $fable == "" then [] else [
+      {scope: "model:fable", status: "known", effectivePercentRemaining: ($fable | tonumber), runway: {status: "through_reset"}, selection: {spendPriority: $sp}}
+    ] end))}}]
+  }' > "$dir/quota.json"
+}
+
+# run_accounts: the resolver against the ambient fixture, an isolated HOME for
+# the ordinary roots, and the account lists the case wrote.
+run_accounts() {
+  reset_log
+  rm -f "$ACCT_HOME/.claude/quota.json" "$ACCT_HOME/.codex/quota.json" "$SECOND_CLAUDE/quota.json" "$SECOND_CODEX/quota.json"
+  write_response "$RESPONSE" rule_4 0.9
+  QUOTA_AXI_FIXTURE="$ACCT_QUOTA" HOME="$ACCT_HOME" TYPESAFE_API_KEY=$KEY "$@"
+}
+
+# Reproduction: today's resolver reads only the ambient row (3% < the 25% floor),
+# marks Claude not eligible, and sends the work to Codex although the second
+# account has 98% and the best spendPriority.
+cp "$ACCT_RULES" "$RULES"
+printf 'ordinary\n%s\n' "$SECOND_CLAUDE" > "$HOME_DIR/config/claude-accounts"
+reset_log
+rm -f "$ACCT_HOME/.claude/quota.json"
+acct_quota "$ACCT_HOME/.claude" claude 3 -2.1
+acct_quota "$SECOND_CLAUDE" claude 98 1.67
+write_response "$RESPONSE" rule_4 0.9
+QUOTA_AXI_FIXTURE="$ACCT_QUOTA" HOME="$ACCT_HOME" TYPESAFE_API_KEY=$KEY run code out err "$BRIEF" --project pager
+expect_code 0 "$code" "declared Claude accounts exit 0"
+assert_contains "$out" '  status: clear' "declared Claude accounts resolve clear"
+assert_contains "$out" "  profile: --harness 'claude' --model 'sonnet' --effort 'high' --account '$SECOND_CLAUDE'" \
+  "the second Claude account wins on spendPriority and the profile line names it with --account"
+assert_contains "$out" "account=ordinary" "the ordinary Claude account is its own candidate line"
+assert_contains "$out" "account=$SECOND_CLAUDE" "the second Claude account is its own candidate line"
+printf '%s\n' "$out" | grep "account=ordinary" | grep -q 'not eligible: profile floor all_models below 25%' ||
+  fail "the ordinary account is below the profile floor on its own row, not the ambient one"
+printf '%s\n' "$out" | grep "account=$SECOND_CLAUDE" | grep -q 'remaining=98%  spendPriority=1.67' ||
+  fail "the second account carries its own measured row"
+printf '%s\n' "$out" | grep "account=$SECOND_CLAUDE" | grep -q -- '-> eligible$' || fail "the second account is eligible"
+pass "each declared Claude account is its own candidate, measured on its own row, and the clear profile names the account"
+
+# Every account below the floor: the Claude candidates are all ineligible.
+run_accounts true
+acct_quota "$ACCT_HOME/.claude" claude 3 -2.1
+acct_quota "$SECOND_CLAUDE" claude 10 -1.2
+QUOTA_AXI_FIXTURE="$ACCT_QUOTA" HOME="$ACCT_HOME" TYPESAFE_API_KEY=$KEY run code out err "$BRIEF" --project pager
+expect_code 0 "$code" "all accounts below the floor exit 0"
+assert_contains "$out" "  profile: --harness 'codex' --model 'gpt-5.6-sol'" "Codex wins when every Claude account is below the floor"
+assert_not_contains "$out" '--account' "a non-account runner's profile line carries no --account"
+[ "$(printf '%s\n' "$out" | grep -c 'not eligible: profile floor all_models below 25%')" -eq 2 ] ||
+  fail "both Claude accounts are not eligible on their own rows"
+pass "all declared Claude accounts below the floor leave the Claude profile ineligible"
+
+# One account unmeasurable: it stays eligible with disclosed uncertainty and
+# never outranks a measured account.
+run_accounts true
+acct_quota "$ACCT_HOME/.claude" claude 60 0.5
+QUOTA_AXI_FIXTURE="$ACCT_QUOTA" HOME="$ACCT_HOME" TYPESAFE_API_KEY=$KEY run code out err "$BRIEF" --project pager
+expect_code 0 "$code" "one unmeasurable account exits 0"
+assert_contains "$out" "  profile: --harness 'claude' --model 'sonnet' --effort 'high' --account 'ordinary'" "the measured account is chosen"
+printf '%s\n' "$out" | grep "account=$SECOND_CLAUDE" | grep -q -- '-> eligible, unranked: .*quota-axi could not read this account.*disclosed uncertainty' ||
+  fail "the unmeasurable account is eligible and unranked with its reason disclosed"
+assert_contains "$out" 'unranked (claude)' "the unranked account is summarized in a note"
+pass "an unmeasurable declared account stays eligible with disclosed uncertainty and is never ranked"
+
+# An unmeasurable account alone is not rankable, so the rankable Codex wins.
+run_accounts true
+printf 'ordinary\n' > "$HOME_DIR/config/claude-accounts"
+QUOTA_AXI_FIXTURE="$ACCT_QUOTA" HOME="$ACCT_HOME" TYPESAFE_API_KEY=$KEY run code out err "$BRIEF" --project pager
+assert_contains "$out" "  profile: --harness 'codex' --model 'gpt-5.6-sol'" "a lone unmeasured account does not displace a rankable candidate"
+printf '%s\n' "$out" | grep "account=ordinary" | grep -q 'eligible, unranked' || fail "the lone unmeasured account is disclosed"
+printf 'ordinary\n%s\n' "$SECOND_CLAUDE" > "$HOME_DIR/config/claude-accounts"
+pass "an unmeasured account is disclosed but does not displace a measured candidate"
+
+# Each account is read once under its own root; the ambient snapshot is read once.
+run_accounts true
+acct_quota "$ACCT_HOME/.claude" claude 3 -2.1
+acct_quota "$SECOND_CLAUDE" claude 98 1.67
+QUOTA_AXI_FIXTURE="$ACCT_QUOTA" HOME="$ACCT_HOME" TYPESAFE_API_KEY=$KEY run code out err "$BRIEF" --project pager
+assert_equals "1" "$(grep -c '^--json$' "$LOG/quota-axi.calls")" "the ambient snapshot is still read once"
+assert_equals "2" "$(grep -c -- '--provider claude --profile-only --json' "$LOG/quota-axi.calls")" "each declared account is read exactly once"
+assert_contains "$(cat "$LOG/quota-axi.roots")" "$ACCT_HOME/.claude --provider claude" "ordinary is read from ~/.claude"
+assert_contains "$(cat "$LOG/quota-axi.roots")" "$SECOND_CLAUDE --provider claude" "the second account is read from its own root"
+pass "each declared account is measured once through the per-account read"
+
+# A rule-level floor on the Claude family is satisfied by any declared account:
+# the ambient fable row (15%) is below the 20% floor, the second account's is not.
+run_accounts true
+cp "$BASE_RULES" "$RULES"
+write_response "$RESPONSE" rule_1 0.9
+sed -i 's/"rule_1": 0.01/"rule_1": 0.96/; s/"rule_4": 0.96/"rule_4": 0.01/' "$RESPONSE"
+acct_quota "$ACCT_HOME/.claude" claude 40 0.2 through_reset 15
+acct_quota "$SECOND_CLAUDE" claude 90 1.0 through_reset 60
+QUOTA_AXI_FIXTURE="$QUOTA" HOME="$ACCT_HOME" TYPESAFE_API_KEY=$KEY run code out err "$BRIEF" --project pager
+expect_code 0 "$code" "rule floor with declared accounts exits 0"
+assert_contains "$out" "  profile: --harness 'claude' --model 'fable' --effort 'xhigh' --account '$SECOND_CLAUDE'" \
+  "the rule floor is met by the second account, so the rule is kept and names that account"
+acct_quota "$SECOND_CLAUDE" claude 90 1.0 through_reset 12
+QUOTA_AXI_FIXTURE="$QUOTA" HOME="$ACCT_HOME" TYPESAFE_API_KEY=$KEY run code out err "$BRIEF" --project pager
+assert_contains "$out" 'fall through to default' "every account below the rule floor falls through to default"
+assert_contains "$out" "  profile: --harness 'claude' --model 'opus' --account '$SECOND_CLAUDE'" "the default's own Claude profile is expanded per account and chosen on its best account"
+assert_not_contains "$out" "'fable'" "the rule's fable profile is not offered once its floor fails on every account"
+rm -f "$HOME_DIR/config/claude-accounts"
+pass "a rule-level floor on a declared-account runner is judged on every declared account"
+
+# The Codex list expands the same way, bound to each CODEX_HOME's own reading.
+cp "$ACCT_RULES" "$RULES"
+jq '.rules[3].use = [
+      {harness:"claude",model:"sonnet",effort:"high"},
+      {harness:"codex",model:"gpt-5.6-sol",floor:{scope:"all_models",min_percent:50}}]' "$BASE_RULES" > "$RULES"
+jq '(.providers[] | select(.provider == "claude").quotaSemantics.effectiveAvailability[0].selection.spendPriority) = -3' "$QUOTA" > "$ACCT_QUOTA"
+printf 'ordinary\n%s\n' "$SECOND_CODEX" > "$HOME_DIR/config/codex-accounts"
+run_accounts true
+acct_quota "$ACCT_HOME/.codex" codex 10 -2
+acct_quota "$SECOND_CODEX" codex 80 0.9
+QUOTA_AXI_FIXTURE="$ACCT_QUOTA" HOME="$ACCT_HOME" TYPESAFE_API_KEY=$KEY run code out err "$BRIEF" --project pager
+expect_code 0 "$code" "declared Codex accounts exit 0"
+assert_contains "$out" "  profile: --harness 'codex' --model 'gpt-5.6-sol' --account '$SECOND_CODEX'" "the second Codex home wins and the profile line names it"
+printf '%s\n' "$out" | grep "account=ordinary" | grep -q 'not eligible: profile floor all_models below 50%' ||
+  fail "the ordinary Codex home is judged on its own row"
+assert_not_contains "$(printf '%s\n' "$out" | grep 'candidate: claude')" 'account=' "the Claude candidate is untouched by a Codex-only list"
+assert_equals "2" "$(grep -c -- '--provider codex --profile-only --json' "$LOG/quota-axi.calls")" "each declared Codex home is read once"
+pass "declared Codex homes are candidates measured on their own readings"
+rm -f "$HOME_DIR/config/codex-accounts"
+
+# A refused account list is config, so it exits 2 before the brief is sent.
+cp "$ACCT_RULES" "$RULES"
+printf 'ordinary\nordinary\n' > "$HOME_DIR/config/codex-accounts"
+run_accounts true
+QUOTA_AXI_FIXTURE="$ACCT_QUOTA" HOME="$ACCT_HOME" TYPESAFE_API_KEY=$KEY run code out err "$BRIEF" --project pager
+expect_code 2 "$code" "a duplicate declared account list is refused"
+assert_equals '' "$out" "a refused account list prints no resolution"
+assert_absent "$LOG/argv" "a refused account list makes no network call"
+assert_absent "$LOG/quota-axi.calls" "a refused account list reads no quota"
+pass "a malformed account list is refused before anything is sent"
+
+# A runner the rules never name is not read, so its broken list blocks nothing.
+jq '.rules |= map(.use = {harness:"claude",model:"sonnet",effort:"high"} | del(.floor))
+    | .default = {harness:"claude",model:"sonnet",effort:"high"}' "$ACCT_RULES" > "$RULES"
+printf 'ordinary\nordinary\n' > "$HOME_DIR/config/codex-accounts"
+run_accounts true
+QUOTA_AXI_FIXTURE="$ACCT_QUOTA" HOME="$ACCT_HOME" TYPESAFE_API_KEY=$KEY run code out err "$BRIEF" --project pager
+expect_code 0 "$code" "a broken list for an unused runner does not block intake"
+assert_contains "$out" '  status: clear' "a Claude-only rules file resolves despite a broken Codex list"
+pass "an account list for a runner the rules never name is not validated"
+rm -f "$HOME_DIR/config/codex-accounts"
+
+# With no account list the output is exactly what the ambient snapshot gives,
+# and no per-account read happens.
+cp "$ACCT_RULES" "$RULES"
+jq '(.providers[] | select(.provider == "claude").quotaSemantics.effectiveAvailability[0]) |=
+      (.effectivePercentRemaining = 3 | .selection.spendPriority = -2.1) |
+    (.providers[] | select(.provider == "codex").quotaSemantics.effectiveAvailability[0]) |=
+      (.effectivePercentRemaining = 40 | .selection.spendPriority = -0.85)' "$QUOTA" > "$ACCT_QUOTA"
+run_accounts true
+QUOTA_AXI_FIXTURE="$ACCT_QUOTA" HOME="$ACCT_HOME" TYPESAFE_API_KEY=$KEY run code out err "$BRIEF" --project pager
+expect_code 0 "$code" "no account list exits 0"
+assert_not_contains "$out" 'account' "no account list prints no account wording"
+assert_equals '--json' "$(cat "$LOG/quota-axi.calls")" "no account list makes the one ambient read only"
+assert_equals "0" "$(grep -c . "$LOG/quota-axi.roots" 2>/dev/null || echo 0)" "no account list reads no account root"
+assert_equals "  candidate: claude:sonnet  provider=claude  scope=all_models  remaining=3%  spendPriority=-  runway=projected_exhaustion  -> not eligible: profile floor all_models below 25%" \
+  "$(printf '%s\n' "$out" | grep '^  candidate: claude:')" "the Claude candidate line is the ambient-row line, unchanged"
+pass "without an account list the resolver output and quota reads are unchanged"
+cp "$BASE_RULES" "$RULES"
+cp "$QUOTA" "$ACCT_QUOTA"
+# --- devin: priced lines rank on included_quota, Free lines draw on no window --
+reset_log
+DEVIN_RULES="$TMP_ROOT/devin-rules.json"
+DEVIN_QUOTA="$TMP_ROOT/devin-quota.json"
+DEVIN_FREE_UNRANKED='candidate: devin:swe-2-medium  provider=devin  -> eligible, unranked: no applicable quota row for provider devin: disclosed uncertainty'
+DEVIN_MODELLESS_UNRANKED='candidate: devin:-  provider=devin  -> eligible, unranked: no applicable quota row for provider devin: disclosed uncertainty'
+DEVIN_PRICED_APPROVAL='  reason: devin:fusion-claude-fable-5-1-high-sidekick-swe-2-medium is not a Free SWE-2 line: a priced Devin launch requires the captain'"'"'s explicit approval before dispatch and is allowed only when the native Claude or Codex quota is exhausted'
+cat > "$DEVIN_RULES" <<'JSON'
+{
+  "rules": [
+    {
+      "when": "Devin work.",
+      "use": [
+        { "harness": "devin", "model": "swe-2-medium" },
+        { "harness": "devin" },
+        { "harness": "devin", "model": "fusion-claude-fable-5-1-high-sidekick-swe-2-medium" },
+        { "harness": "claude", "model": "sonnet", "effort": "high" }
+      ]
+    }
+  ]
+}
+JSON
+cp "$DEVIN_RULES" "$RULES"
+cat > "$RESPONSE" <<'JSON'
+{ "model": "jev-1.13.0",
+  "answers": { "rule": { "type": "choice", "choice": "rule_1", "confidence": 0.9,
+    "probabilities": { "rule_1": 0.9, "default": 0.1 } } },
+  "usage": { "input_tokens": 10, "output_tokens": 4 } }
+JSON
+jq '.providers += [{"provider":"devin","state":{"status":"fresh"},"quotaSemantics":{"status":"known","effectiveAvailability":[
+  {"scope":"included_quota","status":"known","effectivePercentRemaining":100,"runway":{"status":"through_reset"},"selection":{"spendPriority":12.9}}
+]}}]' "$QUOTA" > "$DEVIN_QUOTA"
+TYPESAFE_API_KEY=$KEY QUOTA_AXI_FIXTURE="$DEVIN_QUOTA" run code out err "$BRIEF"
+assert_contains "$out" '  status: escalate' "a winning priced devin line escalates"
+assert_contains "$out" "$DEVIN_PRICED_APPROVAL" "the escalation names the priced Devin approval gate"
+assert_not_contains "$out" '  profile:' "a priced devin pick emits no dispatchable profile"
+assert_contains "$out" "$DEVIN_FREE_UNRANKED" "a Free SWE-2 line draws on no included_quota row"
+assert_contains "$out" "$DEVIN_MODELLESS_UNRANKED" "a devin profile with no model draws on no included_quota row"
+assert_contains "$out" 'candidate: devin:fusion-claude-fable-5-1-high-sidekick-swe-2-medium  provider=devin  scope=included_quota  remaining=100%  spendPriority=12.9  runway=through_reset  -> eligible' "a priced devin line ranks on included_quota"
+
+DEVIN_EXHAUSTED="$TMP_ROOT/devin-exhausted.json"
+jq '(.providers[] | select(.provider == "devin") | .quotaSemantics.effectiveAvailability[] | select(.scope == "included_quota")) |= (.effectivePercentRemaining = 0 | .runway.status = "exhausted_now")' "$DEVIN_QUOTA" > "$DEVIN_EXHAUSTED"
+TYPESAFE_API_KEY=$KEY QUOTA_AXI_FIXTURE="$DEVIN_EXHAUSTED" run code out err "$BRIEF"
+assert_contains "$out" "$DEVIN_FREE_UNRANKED" "an exhausted included window never vetoes a Free SWE-2 line"
+assert_contains "$out" "$DEVIN_MODELLESS_UNRANKED" "an exhausted included window never vetoes a devin profile with no model"
+assert_contains "$out" 'candidate: devin:fusion-claude-fable-5-1-high-sidekick-swe-2-medium  provider=devin  scope=included_quota  remaining=0%  spendPriority=-  runway=exhausted_now  -> not eligible: runway exhausted_now at included_quota' "an exhausted included window vetoes a priced devin line"
+assert_contains "$out" "  profile: --harness 'claude' --model 'sonnet' --effort 'high'" "a healthy other provider still clears"
+
+jq '.shared_quota = true | .rules[0].use |= [.[2], .[0], .[3]]' "$DEVIN_RULES" > "$RULES"
+reset_log
+TYPESAFE_API_KEY=$KEY run code out err "$BRIEF"
+assert_contains "$out" '  status: escalate' "shared-quota never clears a priced devin line"
+assert_contains "$out" "$DEVIN_PRICED_APPROVAL" "shared-quota names the priced Devin approval gate"
+assert_not_contains "$out" '  profile:' "shared-quota emits no profile for a priced devin line"
+jq '.shared_quota = true' "$DEVIN_RULES" > "$RULES"
+TYPESAFE_API_KEY=$KEY run code out err "$BRIEF"
+assert_contains "$out" '  status: clear' "shared-quota clears a Free devin line"
+assert_contains "$out" "  profile: --harness 'devin' --model 'swe-2-medium'" "shared-quota dispatches the first declared Free devin line"
+
+DEVIN_PREFIXED_APPROVAL='  reason: devin:acme/swe-2-max is not a Free SWE-2 line: a priced Devin launch requires the captain'"'"'s explicit approval before dispatch and is allowed only when the native Claude or Codex quota is exhausted'
+jq '.rules[0].use |= [.[0], {"harness":"devin","model":"acme/swe-2-max"}, .[3]]' "$DEVIN_RULES" > "$RULES"
+TYPESAFE_API_KEY=$KEY QUOTA_AXI_FIXTURE="$DEVIN_QUOTA" run code out err "$BRIEF"
+assert_contains "$out" 'candidate: devin:acme/swe-2-max  provider=devin  scope=included_quota  remaining=100%  spendPriority=12.9  runway=through_reset  -> eligible' "a prefixed swe-2 id ranks on included_quota"
+assert_contains "$out" '  status: escalate' "a winning prefixed swe-2 id escalates"
+assert_contains "$out" "$DEVIN_PREFIXED_APPROVAL" "a prefixed swe-2 id names the priced Devin approval gate"
+assert_not_contains "$out" '  profile:' "a prefixed swe-2 id emits no dispatchable profile"
+jq '.shared_quota = true | .rules[0].use |= [{"harness":"devin","model":"acme/swe-2-max"}] + .' "$DEVIN_RULES" > "$RULES"
+TYPESAFE_API_KEY=$KEY run code out err "$BRIEF"
+assert_contains "$out" '  status: escalate' "shared-quota never clears a prefixed swe-2 id"
+assert_contains "$out" "$DEVIN_PREFIXED_APPROVAL" "shared-quota names the priced Devin approval gate for a prefixed swe-2 id"
+assert_not_contains "$out" '  profile:' "shared-quota emits no profile for a prefixed swe-2 id"
+DEVIN_PI_MODEL='devin/fusion-claude-fable-5-1-high-sidekick-swe-2-medium'
+jq --arg m "$DEVIN_PI_MODEL" '.rules[0].use |= [{"harness":"pi","model":$m,"provider":"devin"}, .[3]]' "$DEVIN_RULES" > "$RULES"
+TYPESAFE_API_KEY=$KEY QUOTA_AXI_FIXTURE="$DEVIN_QUOTA" run code out err "$BRIEF"
+expect_code 0 "$code" "a pi provider-devin lane exits 0"
+assert_contains "$out" "candidate: pi:$DEVIN_PI_MODEL  provider=devin  -> eligible, unranked: no applicable quota row for provider devin: disclosed uncertainty" "a pi lane declaring provider devin draws on no included_quota row"
+assert_not_contains "$out" "candidate: pi:$DEVIN_PI_MODEL  provider=devin  scope=included_quota" "a pi lane declaring provider devin never ranks on included_quota"
+assert_contains "$out" '  status: clear' "a pi provider-devin lane leaves the other candidate to clear"
+assert_contains "$out" "  profile: --harness 'claude' --model 'sonnet' --effort 'high'" "the ranked claude candidate is chosen over an unranked pi provider-devin lane"
+assert_not_contains "$out" "--harness 'pi'" "an unranked pi provider-devin lane is never the chosen profile"
+
+jq --arg m "$DEVIN_PI_MODEL" '
+  .rules[0].use |= (
+    map(if .harness == "devin" then .quota_scope = "included_quota" else . end)
+    + [{"harness":"pi","model":$m,"provider":"devin","quota_scope":"included_quota"}]
+  )
+' "$DEVIN_RULES" > "$RULES"
+DEVIN_SCOPE_UNRANKED='provider=devin  scope=included_quota  remaining=-%  spendPriority=-  runway=-  -> eligible, unranked: declared quota_scope included_quota has no quota row for provider devin: not rankable'
+for snapshot in "$DEVIN_QUOTA" "$DEVIN_EXHAUSTED"; do
+  TYPESAFE_API_KEY=$KEY QUOTA_AXI_FIXTURE="$snapshot" run code out err "$BRIEF"
+  expect_code 0 "$code" "explicit included_quota profiles exit 0"
+  assert_contains "$out" "candidate: devin:swe-2-medium  $DEVIN_SCOPE_UNRANKED" "an explicit included_quota never binds the plan window to Free Devin"
+  assert_contains "$out" "candidate: devin:-  $DEVIN_SCOPE_UNRANKED" "an explicit included_quota never binds the plan window to modelless Devin"
+  assert_contains "$out" "candidate: pi:$DEVIN_PI_MODEL  $DEVIN_SCOPE_UNRANKED" "an explicit included_quota never binds the plan window to Pi"
+  if [ "$snapshot" = "$DEVIN_QUOTA" ]; then
+    assert_contains "$out" "$DEVIN_PRICED_APPROVAL" "a winning explicit priced Devin profile still escalates"
+  else
+    assert_contains "$out" "  profile: --harness 'claude' --model 'sonnet' --effort 'high'" "an exhausted included window still vetoes the explicit priced Devin profile"
+  fi
+done
+pass "an explicit included_quota respects the Devin exemptions for both healthy and exhausted windows"
+
+cp "$BASE_RULES" "$RULES"
+write_response "$RESPONSE" rule_4 0.9
+pass "devin ranks priced lines on included_quota but escalates them for approval, and keeps Free and modelless lines eligible"
 
 printf '# all fm-dispatch-resolve tests passed\n'

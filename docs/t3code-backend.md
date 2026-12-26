@@ -12,8 +12,8 @@ T3 Code runs only the `claude` and `codex` harnesses; every other harness, and a
 
 Prerequisites:
 
-- A running T3 Code server that passes the [capability gate](#capability-gate).
-  T3 stable 0.0.45 lacks the Orchestrator V2 thread tools, so it is refused; the verified version is recorded in [`verification/runtime-backends.md`](verification/runtime-backends.md#t3-code).
+- A running T3 Code 0.1.3 or later server that passes the [capability gate](#capability-gate).
+  Earlier servers lack one or more required tools, so the gate refuses them even if they support Orchestrator V2.
 - `node`, which the adapter uses to speak MCP, and `treehouse`.
 - For `codex` tasks, Codex trust for each project (the home, for a secondmate) in the Codex configuration T3's Codex provider instance runs with, by default the server user's `~/.codex/config.toml`: a `[projects."<main checkout>"]` table with `trust_level = "trusted"`.
   Codex applies a project's `.codex/config.toml`, which carries a Codex thread's [per-directory environment](#per-directory-harness-environment), only in a trusted project.
@@ -54,7 +54,10 @@ Under T3's narrower modes Codex's sandbox blocks that write and Claude parks on 
 The credential is much narrower than T3's administrative bearer from `t3 auth session issue`, which this backend no longer uses; T3 accepts an `mcp-client` session only on `/mcp`.
 
 The credential, the server's origin, its environment id, and its version are written to the local, gitignored `config/t3code-token`, mode 0600.
-A missing credential refuses with an error that names the sign-in command; an expired, revoked, or incomplete one asks the captain to sign in again, an over-readable one asks for `chmod 600` or a fresh sign-in, and one that is not valid JSON names the parse error.
+A missing credential refusal names the sign-in command.
+An expired, revoked, or incomplete credential asks the captain to sign in again.
+A credential readable by others asks for `chmod 600` or a fresh sign-in.
+A malformed credential refusal reports the file path.
 A secondmate spawned on this backend gets `config/t3code-token` as a symlink to the primary's credential file, so its own daemon and crew use the same credential without a copy of the secret, and a fresh sign-in reaches them.
 Teardown removes that link, with the rest of the T3 environment the spawn wrote into the home, before a pooled home returns to the pool.
 
@@ -74,14 +77,106 @@ A task's `--model` must be a model that instance lists in T3's catalog.
 `--model default` uses the T3 project's default model only when its instance matches `config/t3code-instances`; otherwise it refuses and asks for an explicit `--model`.
 `--effort` rides as the driver's reasoning option, `effort` for claude and `reasoningEffort` for codex, and must be one of the values the catalog lists for that model.
 An effort replaces only that option: `--model default` keeps every other project default option, such as Codex's service tier or Claude's fast mode, while an explicit model sends only the effort.
-Every selected option is checked against the model's catalog descriptors.
+Every selected option, including a retained project default, must match a choice in the model's catalog.
 
 ### Capability gate
 
-Every call first runs `tools/list` and refuses unless T3 offers every tool in `REQUIRED_TOOLS` in `bin/fm-t3-mcp.mjs` (the thread, project, configuration, pending-request, and catalog tools) and `t3_environment_read`.
+Every call first runs `tools/list` and refuses unless T3 offers every tool in `REQUIRED_TOOLS` in `bin/fm-t3-mcp.mjs` (the thread, project, `t3_thread_configure`, action-based `t3_pending_request`, and catalog tools) and `t3_environment_read`.
 It then refuses unless `t3_environment_read` reports the environment id recorded at sign-in, so a different T3 server behind the same address is never driven with this credential.
 A refusal names the missing tool or both environment ids, and spawn, control, and teardown stop before their first mutation.
 This gate replaces the HTTP dispatch probe and version floor of the pre-V2 transport, which T3 0.0.46 removed.
+
+## Update, switch, and undo
+
+Use this procedure before a Firstmate update, T3 version change, or first switch to T3.
+Keep the active home, installed commands, and default `~/.t3` outside the rehearsal.
+
+1. Record the current Firstmate commit, exact T3 binary version and location, environment id, backend selection, and harness/model/effort combinations used for dispatch.
+   Keep the previous Firstmate checkout and T3 binary available until the candidate passes.
+2. Prepare separate Firstmate code, home, and config directories under a temporary root.
+   Use a disposable T3 environment with its own origin and base directory and a credential issued for that environment, or run the portable fake-server tests below.
+   Use the same provider instance mappings and dispatch choices in the disposable environment when testing a real candidate.
+3. Run `bin/fm-t3code-check.sh --help` for the read-only probe and run the probe for each dispatch choice before and after changing one component at a time.
+   Pass the scratch config directory explicitly and pass the scratch project's T3 id for a project default.
+   Require exit zero and compare the reported version, environment id, and resolved selection against the intended target.
+   A portable fixture verifies Firstmate behavior against the fixture catalog, so use a separately authorized scratch server to verify the actual candidate T3 build.
+4. Run the portable T3 adapter and transport tests from [Regression entry points](#regression-entry-points) and include `tests/fm-update.test.sh` for a Firstmate change.
+   On any failure, stop before applying the update or restarting mates and retain the refusal and previous version information.
+
+The probe checks the advertised tool names and exercises the catalog reads.
+The receipt reports the credential's recorded access mode.
+Verifying mutation permissions and launch behavior requires a separately authorized scratch task.
+
+### Automatic fork upkeep in a scratch workspace
+
+`bin/fm-fork-upkeep.py` checks and promotes updates to the two source forks as one pair in a private scratch workspace.
+It creates independent Git copies of known-good commits, fetches each upstream tip, and rebases each fork's local commits from its recorded upstream base.
+Rewritten upstream history or a rebase conflict stops the run.
+After a change, the updater runs the Firstmate transport, T3 adapter, self-update, and documentation suites, then the T3 suite and pair compatibility gate specified in the recipe.
+
+The JSON recipe has four top-level keys.
+
+- `firstmate` and `t3` each take `source` (an absolute path to a local scratch
+  clone), `commit` (the full known-good fork commit), `base` (the full upstream
+  commit underneath the fork's changes), `upstream` (an HTTPS URL without
+  credentials or an absolute local fixture path), and `ref` (one full upstream
+  branch or tag ref).
+- `t3_check` is the absolute path to a trusted executable that runs the T3 build
+  and test checks for the candidate. `compatibility_check` is an absolute path
+  to a trusted executable that checks the pair. Both receive one argument, the
+  directory containing the candidate `firstmate/` and `t3/` clones. Return a
+  nonzero exit if any required check fails, skips, or cannot run.
+- The pair gate prepares and tears down its own disposable T3 environment and
+  invokes the candidate `firstmate/bin/fm-t3code-check.sh` against that
+  environment. Compare the reported candidate version, environment id, and
+  harness selection against the recipe's intended values. A fake server is
+  sufficient for a fixture run. Use a separately authorized scratch server
+  and credential to check a real build.
+
+Use an absolute path for the new private scratch directory.
+
+```sh
+bin/fm-fork-upkeep.py init "$scratch/upkeep" "$scratch/recipe.json"
+bin/fm-fork-upkeep.py update "$scratch/upkeep"
+bin/fm-fork-upkeep.py undo "$scratch/upkeep"
+```
+
+`init` copies the operator-selected baseline.
+After all gates pass, `update` atomically changes `state.json` to point to both verified candidate revisions and records the previous pair.
+`undo` verifies and restores that pair in one step.
+Later updates leave the rolled-back upstream tips on hold until at least one upstream advances.
+Seed a new workspace when the local patch stack changes outside upkeep.
+A refusal leaves the selected pair in place.
+Each run reports its status, selected commits, and stage logs as JSON for Hub.
+Keep the workspace private and place its retained copies and receipts under the operator's retention policy.
+
+Start `bin/fm-fork-upkeep.py watch "$scratch/upkeep" --interval-seconds 3600` when the scratch pair is ready for unattended checks.
+The foreground process checks immediately and prints one JSON receipt per check, including refusals, then waits the requested interval before trying again.
+Run `undo` between checks or retry it when an active check releases the workspace lock.
+Send SIGINT or SIGTERM to stop the watcher after any active check finishes.
+
+Checks inherit the toolchain on `PATH` and get a fresh home and temp directory with live suites disabled.
+Use trusted source revisions and gate executables because they still have the operator's OS access.
+The tool selects source snapshots locally.
+Installing a persistent schedule, rolling out a runtime, migrating or restoring data, and publishing each require a separate operator action.
+
+### Switch rehearsal
+
+1. Keep the existing backend setting and use the per-task `--backend t3code` selector for a new scratch task only after the check passes and a launch is authorized.
+2. Verify that the scratch task records `backend=t3code` and its T3 thread id.
+   Existing tasks remain bound to the backend in their metadata.
+3. Undo selection for future tasks by dropping the per-task selector.
+   If rehearsing a persistent selection, save the scratch `config/backend` file before writing `t3code`, then restore its original bytes or remove the scratch file if it was originally absent.
+   Retire any created scratch task through its recorded backend before shutting down its scratch T3 server.
+
+### Version rollback
+
+1. Stop only the candidate scratch server and point the rehearsal back at the retained Firstmate checkout and T3 binary.
+2. Start the prior binary with its prior scratch base directory, or restore a consistent pre-upgrade snapshot into a fresh scratch directory before starting it.
+   A newer T3 server may migrate its data, so keep the old base directory separate from the candidate's writable copy.
+3. Re-run the probe and portable tests and compare the receipt with the baseline.
+   Firstmate self-update is fast-forward-only and has no automatic rollback.
+   If a live update was separately authorized and already applied, pause dispatch and restarts and have the operator choose a guarded recovery or forward fix before changing live files or moving any branch.
 
 ## Task shape and metadata
 
@@ -121,7 +216,7 @@ A `claude` task checks the leased worktree and refuses a tracked, existing, or s
 ## Current lifecycle and safety
 
 Spawn matches the project (the home, for a secondmate) by real path against T3's live projects, creating one titled `fm-<directory name>` with `t3_project_create` when absent, and leases the worktree for a worker.
-It then launches an idle thread with `t3_thread_launch` (the workspace strategy and branch, `full-access` runtime mode, the model selection) and reads the thread and its `t3_thread_configuration` back; a thread T3 bound to another workspace, runtime mode, instance, model, or option value is archived and the spawn refuses.
+It then launches an idle thread with `t3_thread_launch` (the workspace strategy and branch, `full-access` runtime mode, the model selection) and reads the thread and its `t3_thread_configure` result back; a thread T3 bound to another workspace, runtime mode, instance, model, or option value is archived and the spawn refuses.
 It installs the harness hooks, records metadata, installs the [per-directory harness environment](#per-directory-harness-environment), and sends the encoded brief (the charter, for a secondmate) as the thread's first message with `t3_thread_send`.
 Exact call payloads are owned by `bin/fm-t3-mcp.mjs` and `bin/backends/t3code.sh`.
 
@@ -211,8 +306,10 @@ The poll loop, its wedge timer, and the `FM_BUSY_TURN_MAX_SECS` bound on a runni
 Secondmate threads stay off the splice, as on Herdr.
 In a home that also records Herdr or Rex workers, that backend keeps the push wait and the T3 workers stay on the poll loop, so adding a T3 task never slows Herdr or Rex escalation.
 
-Read and answer a worker's pending questions with [`bin/fm-t3-answer.sh`](../bin/fm-t3-answer.sh), which uses T3's `t3_pending_request_*` tools.
-Those tools list and answer questions only; a permission approval is visible through `t3_thread_read`'s activity view as an `approval_request` item, which is how the wake identifies it, but no `/mcp` tool answers it, so it is surfaced as a count and answered only in T3 Code itself.
+Read and answer a worker's pending questions with [`bin/fm-t3-answer.sh`](../bin/fm-t3-answer.sh).
+The `list`, `read`, and `respond` actions of T3's `t3_pending_request` tool handle questions only.
+The wake identifies permission approvals through `approval_request` items in the `t3_thread_read` activity view and reports a count.
+Only T3 Code itself can answer those approvals.
 
 <a id="away-mode"></a>
 

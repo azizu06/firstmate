@@ -711,4 +711,7 @@ test_self_update_source_follows_branch
 test_self_update_source_refuses_unusable_config
 test_self_update_source_rewrite_is_skipped
 
+# Exercise bin/fm-fork-upkeep.py against independent source-pair fixtures.
+python3 "$ROOT/tests/fm-fork-upkeep.test.py" -v || fail "fork upkeep CLI tests failed"
+
 echo "# all fm-update tests passed"
